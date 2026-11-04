@@ -446,8 +446,32 @@ export class PayLedgerService {
     });
   }
 
-  /** Advances with what has been recovered and what is left. */
-  async listAdvances(q: { status?: string; staff_id?: string }, staffId?: string) {
+  /** Staff to pick from: name, code or mobile, with their houses. An RM finds only their own. */
+  async searchStaff(user: Actor, q: { search?: string }) {
+    const term = String(q.search ?? '').trim();
+    const mine = user.role === 'RM';
+    const rows = await this.sql<{ id: string; full_name: string; staff_code: string; series: string | null; placements: unknown }[]>(
+      `SELECT sa.id, sa.full_name, sa.staff_code, sa.series::text AS series,
+              COALESCE((
+                SELECT jsonb_agg(jsonb_build_object('id', p.id, 'client_name', fc.customer_name, 'status', p.status) ORDER BY p.created_at DESC)
+                  FROM placements p LEFT JOIN finance_customers fc ON fc.id = p.client_id
+                 WHERE p.staff_id = sa.id AND p.status IN ('CONFIRMED','TRIAL')
+              ), '[]'::jsonb) AS placements
+         FROM staff_applicants sa
+        WHERE EXISTS (SELECT 1 FROM placements p WHERE p.staff_id = sa.id)
+          AND ($1 = '' OR sa.full_name ILIKE '%' || $1 || '%' OR sa.staff_code ILIKE '%' || $1 || '%' OR sa.mobile ILIKE '%' || $1 || '%')
+          AND (NOT $2::boolean OR sa.assigned_rm_id = $3::uuid
+               OR EXISTS (SELECT 1 FROM placements p WHERE p.staff_id = sa.id AND p.rm_id = $3::uuid))
+        ORDER BY sa.full_name
+        LIMIT 50`,
+      term, mine, user.id,
+    );
+    return { items: rows };
+  }
+
+  /** Advances with what has been recovered and what is left. An RM sees those of their own staff. */
+  async listAdvances(q: { status?: string; staff_id?: string }, staffId?: string, user?: Actor) {
+    const rmId = user?.role === 'RM' ? user.id : null;
     const rows = await this.sql<Record<string, unknown>[]>(
       `SELECT a.id, a.staff_id, sa.full_name AS staff_name, sa.staff_code, a.amount::float AS amount, a.status, a.reason,
               a.instalments, a.cap_exempt, a.payout_mode, a.payout_ref, a.approved_at, a.paid_at, a.closed_at, a.close_reason,
@@ -467,9 +491,11 @@ export class PayLedgerService {
         WHERE a.kind = 'ADVANCE'
           AND ($1::text IS NULL OR a.status = $1)
           AND ($2::uuid IS NULL OR a.staff_id = $2::uuid)
+          AND ($3::uuid IS NULL OR sa.assigned_rm_id = $3::uuid
+               OR EXISTS (SELECT 1 FROM placements p WHERE p.staff_id = a.staff_id AND p.rm_id = $3::uuid))
         ORDER BY a.created_at DESC
         LIMIT 500`,
-      q.status ? q.status.toUpperCase() : null, staffId ?? q.staff_id ?? null,
+      q.status ? q.status.toUpperCase() : null, staffId ?? q.staff_id ?? null, rmId,
     );
     return { items: rows };
   }

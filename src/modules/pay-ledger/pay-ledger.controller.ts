@@ -70,11 +70,19 @@ export class PayLedgerController {
   }
 
   @Get('finance/advances')
-  @Roles(UserRole.FINANCE, UserRole.ADMIN, UserRole.BM)
-  @ApiOperation({ summary: 'Advances with recovered, left_to_recover and written_off, newest first' })
+  @Roles(UserRole.FINANCE, UserRole.ADMIN, UserRole.BM, UserRole.RM)
+  @ApiOperation({ summary: 'Advances with recovered, left_to_recover and written_off, newest first. An RM sees those of their own staff.' })
   @ApiQuery({ name: 'status', required: false }) @ApiQuery({ name: 'staff_id', required: false })
-  listAdvances(@Query() q: { status?: string; staff_id?: string }) {
-    return this.svc.listAdvances(q);
+  listAdvances(@Req() req: Req, @Query() q: { status?: string; staff_id?: string }) {
+    return this.svc.listAdvances(q, undefined, req.user);
+  }
+
+  @Get('finance/staff/search')
+  @Roles(UserRole.FINANCE, UserRole.ADMIN, UserRole.HR, UserRole.BM, UserRole.RM)
+  @ApiOperation({ summary: 'Staff to pick from, by name, code or mobile, with their active houses. An RM finds only their own.' })
+  @ApiQuery({ name: 'search', required: false })
+  searchStaff(@Req() req: Req, @Query() q: { search?: string }) {
+    return this.svc.searchStaff(req.user, q);
   }
 
   @Post('finance/advances/:id/approve')
