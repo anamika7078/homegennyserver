@@ -728,6 +728,35 @@ model PayAdjustment {
   @@map("pay_adjustments")
 }
 
+/// One placement's one day: how it was marked, and what it adds to the month's
+/// bill, pay, statutory and fee. Worked out by payroll's own preview, as the
+/// difference between the month to this day and the month to the day before, so
+/// a month's days add up to its invoice. scratch/_daily_pnl_migration.js
+model DailyPnlSnapshot {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  snapshotDate      DateTime @map("snapshot_date") @db.Date
+  placementId       String   @map("placement_id") @db.Uuid
+  staffId           String   @map("staff_id") @db.Uuid
+  clientId          String?  @map("client_id") @db.Uuid
+  branchId          String?  @map("branch_id") @db.Uuid
+  attendanceStatus  String   @map("attendance_status") @db.VarChar(20)
+  source            String?  @db.VarChar(20)
+  clientStatus      String?  @map("client_status") @db.VarChar(20)
+  billableAmount    Decimal  @default(0) @map("billable_amount") @db.Decimal(12, 2)
+  salaryCost        Decimal  @default(0) @map("salary_cost") @db.Decimal(12, 2)
+  employerStatutory Decimal  @default(0) @map("employer_statutory") @db.Decimal(12, 2)
+  feeAmount         Decimal  @default(0) @map("fee_amount") @db.Decimal(12, 2)
+  gstAmount         Decimal  @default(0) @map("gst_amount") @db.Decimal(12, 2)
+  note              String?
+  computedAt        DateTime @default(now()) @map("computed_at") @db.Timestamptz(6)
+
+  @@unique([snapshotDate, placementId], map: "daily_pnl_snapshots_day_uniq")
+  @@index([clientId, snapshotDate], map: "idx_daily_pnl_client")
+  @@index([staffId, snapshotDate], map: "idx_daily_pnl_staff")
+  @@index([branchId, snapshotDate], map: "idx_daily_pnl_branch")
+  @@map("daily_pnl_snapshots")
+}
+
 /// A correction of a sent invoice: the deltas, and the credit note or
 /// supplementary invoice that settled them. scratch/_invoice_correction_migration.js
 model InvoiceCorrection {

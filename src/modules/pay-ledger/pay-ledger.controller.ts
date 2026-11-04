@@ -3,6 +3,7 @@ import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger'
 import type { Response } from 'express';
 import { Roles, UserRole } from '../auth/decorators/roles.decorator';
 import { PayLedgerService } from './pay-ledger.service';
+import { DailyPnlService } from './daily-pnl.service';
 
 type Req = { user: { id: string; role: string } };
 
@@ -11,7 +12,7 @@ type Req = { user: { id: string; role: string } };
 @ApiBearerAuth()
 @Controller({ version: '1' })
 export class PayLedgerController {
-  constructor(private readonly svc: PayLedgerService) {}
+  constructor(private readonly svc: PayLedgerService, private readonly pnlSvc: DailyPnlService) {}
 
   @Get('finance/staff/:staffId/ledger')
   @Roles(UserRole.FINANCE, UserRole.ADMIN, UserRole.HR, UserRole.BM, UserRole.RM)
@@ -136,6 +137,41 @@ export class PayLedgerController {
     const html = await this.svc.partialSlipHtml(req.user, staffId, q);
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(html);
+  }
+
+  @Get('finance/pnl')
+  @Roles(UserRole.FINANCE, UserRole.ADMIN, UserRole.BM)
+  @ApiOperation({
+    summary: 'Profit and loss for a date range, by day, client, staff or branch',
+    description:
+      '?from&to (default this month to yesterday), group=day|client|staff|branch, branch_id, client_id, staff_id. ' +
+      'groups[]: present, half_days, absent, leave, not_marked, disputed, billable, salary, statutory, fee, incentives, ' +
+      'written_off, margin (fee − incentives − written_off). reconciliation[]: whole months against approved invoices. ' +
+      'A BM sees their own branch only.',
+  })
+  @ApiQuery({ name: 'from', required: false }) @ApiQuery({ name: 'to', required: false })
+  @ApiQuery({ name: 'group', required: false }) @ApiQuery({ name: 'branch_id', required: false })
+  @ApiQuery({ name: 'client_id', required: false }) @ApiQuery({ name: 'staff_id', required: false })
+  pnl(@Req() req: Req, @Query() q: { from?: string; to?: string; group?: string; branch_id?: string; client_id?: string; staff_id?: string }) {
+    return this.pnlSvc.statement(req.user, q);
+  }
+
+  @Get('finance/pnl/attendance')
+  @Roles(UserRole.FINANCE, UserRole.ADMIN, UserRole.BM)
+  @ApiOperation({ summary: 'The day-wise snapshot: every placement on ?date= (default yesterday), how it was marked, and what it added' })
+  @ApiQuery({ name: 'date', required: false }) @ApiQuery({ name: 'branch_id', required: false }) @ApiQuery({ name: 'client_id', required: false })
+  pnlAttendance(@Req() req: Req, @Query() q: { date?: string; branch_id?: string; client_id?: string }) {
+    return this.pnlSvc.attendance(req.user, q);
+  }
+
+  @Post('finance/pnl/snapshots/run')
+  @Roles(UserRole.FINANCE, UserRole.ADMIN)
+  @ApiOperation({
+    summary: 'Build or rebuild the snapshots for a range: a backfill, or after a late correction',
+    description: 'Body { from, to }, at most three months. It also runs by itself at 01:30 IST for the day before.',
+  })
+  runSnapshots(@Body() body: { from?: string; to?: string }) {
+    return this.pnlSvc.run(body ?? {});
   }
 
   @Get('me/partial-slip')
