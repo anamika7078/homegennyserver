@@ -3,6 +3,10 @@ import { Prisma } from '@prisma/client';
 import { DataSource } from 'typeorm';
 import { PrismaService } from '../../prisma/prisma.service';
 import { readPayLedgerSettings, syncPayrollLedger } from '../../common/finance/pay-ledger';
+import { readSupplierSettings } from '../../common/finance/supplier-settings';
+import { designationFor } from '../../common/finance/service-lines.util';
+import { formatPeriod } from '../../common/finance/period.util';
+import { PayrollService } from '../payroll/payroll.service';
 
 type Actor = { id: string; role: string };
 
@@ -48,7 +52,11 @@ function istMonth() {
 export class PayLedgerService {
   private readonly logger = new Logger(PayLedgerService.name);
 
-  constructor(private readonly prisma: PrismaService, private readonly dataSource: DataSource) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly dataSource: DataSource,
+    private readonly payroll: PayrollService,
+  ) {}
 
   private sql<T>(q: string, ...params: unknown[]) {
     return this.prisma.$queryRawUnsafe<T>(q, ...params);
@@ -255,22 +263,43 @@ export class PayLedgerService {
 
   /** Money out or on its way, not yet recovered. */
   private async openAdvance(staffId: string) {
+    // Earned wages paid early are not a loan, so they do not block an advance.
     const [row] = await this.sql<{ requested: string; to_recover: string }[]>(
       `SELECT COALESCE(SUM(amount) FILTER (WHERE kind = 'ADVANCE' AND status IN ('PENDING','APPROVED')), 0)::text AS requested,
               COALESCE(SUM(amount) FILTER (WHERE kind = 'ADVANCE_RECOVERY' AND status = 'PENDING'), 0)::text AS to_recover
-         FROM pay_adjustments WHERE staff_id = $1::uuid`,
+         FROM pay_adjustments WHERE staff_id = $1::uuid AND NOT cap_exempt`,
       staffId,
     );
     return { requested: Number(row?.requested ?? 0), toRecover: Number(row?.to_recover ?? 0) };
   }
 
   /** A request for an advance, from the RM's side or the staff member's own app. */
-  async requestAdvance(user: Actor, body: { staff_id?: string; amount?: unknown; reason?: string; instalments?: unknown }) {
+  async requestAdvance(user: Actor, body: {
+    staff_id?: string; amount?: unknown; reason?: string; instalments?: unknown;
+    earned_from?: string; earned_to?: string;
+  }) {
     const staffId = String(body.staff_id ?? '');
     if (!staffId) throw new BadRequestException('staff_id is required.');
     if (user.role !== 'STAFF') await this.assertCanSee(user, staffId);
     const amount = round2(Number(body.amount));
     if (!(amount > 0)) throw new BadRequestException('amount must be more than 0.');
+
+    // Paying against a partial slip: wages already earned, so the measure is what
+    // the slip says is earned, and the month-end payroll takes it back whole.
+    if (body.earned_from || body.earned_to) {
+      const slip = await this.partialSlip(user, staffId, { from: body.earned_from, to: body.earned_to }, true);
+      if (amount > slip.payable_now) {
+        throw new BadRequestException(`Only ₹${slip.payable_now.toLocaleString('en-IN')} is earned and unpaid for ${slip.period_label}.`);
+      }
+      const [row] = await this.dataSource.query(
+        `INSERT INTO pay_adjustments (staff_id, amount, kind, status, reason, instalments, cap_exempt, target_month, target_year, created_by)
+         VALUES ($1, $2, 'ADVANCE', 'PENDING', $3, 1, true, $4, $5, $6) RETURNING id, status`,
+        [staffId, amount, `Earned wages ${slip.period_label}`, slip.month, slip.year, user.id],
+      ) as { id: string; status: string }[];
+      this.logger.log(`[ADVANCE] ₹${amount} of earned wages requested for staff ${staffId} by ${user.id}`);
+      return { id: row.id, status: row.status, amount, instalments: 1, earned_wages: true, payable_now: slip.payable_now };
+    }
+
     const reason = String(body.reason ?? '').trim();
     if (reason.length < 3) throw new BadRequestException('Say what the advance is for (at least 3 characters).');
     const instalments = body.instalments == null || body.instalments === '' ? 1 : Number(body.instalments);
@@ -315,10 +344,13 @@ export class PayLedgerService {
 
   private async advanceFor(m: { query: (q: string, p?: unknown[]) => Promise<unknown> }, id: string) {
     const [a] = await m.query(
-      `SELECT id, staff_id, amount, status, reason, instalments, cap_exempt
+      `SELECT id, staff_id, amount, status, reason, instalments, cap_exempt, target_month, target_year
          FROM pay_adjustments WHERE id = $1 AND kind = 'ADVANCE' FOR UPDATE`,
       [id],
-    ) as { id: string; staff_id: string; amount: string; status: string; reason: string; instalments: number | null; cap_exempt: boolean }[];
+    ) as {
+      id: string; staff_id: string; amount: string; status: string; reason: string; instalments: number | null;
+      cap_exempt: boolean; target_month: number | null; target_year: number | null;
+    }[];
     if (!a) throw new NotFoundException('Advance not found.');
     return a;
   }
@@ -371,9 +403,10 @@ export class PayLedgerService {
       const count = a.instalments && a.instalments > 0 ? a.instalments : 1;
       const each = Math.floor((amount / count) * 100) / 100;
       const first = round2(amount - each * (count - 1));
-      const now = istMonth();
+      // Earned wages come back from the month they were earned in.
+      const start = a.target_month && a.target_year ? { month: a.target_month, year: a.target_year } : istMonth();
       for (let i = 0; i < count; i++) {
-        const when = now.year * 12 + (now.month - 1) + i;
+        const when = start.year * 12 + (start.month - 1) + i;
         await m.query(
           `INSERT INTO pay_adjustments (staff_id, amount, kind, status, reason, parent_id, target_month, target_year, cap_exempt, created_by)
            VALUES ($1, $2, 'ADVANCE_RECOVERY', 'PENDING', $3, $4, $5, $6, $7, $8)`,
@@ -454,6 +487,157 @@ export class PayLedgerService {
       can_request: !(open.requested > 0 || open.toRecover > 0) && earnings > 0,
       max_amount: round2(earnings * (settings.advanceCapPct / 100)),
     };
+  }
+
+  // ── Partial salary slip ────────────────────────────────────────────────
+
+  /**
+   * What a staff member earned for some days of a month, across every house,
+   * worked out by the same preview payroll itself uses, so the month-end figure
+   * for those days cannot differ. A statement only: nothing is written, and money
+   * paid against it is an advance of earned wages.
+   */
+  async partialSlip(user: Actor, staffId: string, q: { from?: string; to?: string }, internal = false) {
+    if (!internal && user.role !== 'STAFF') await this.assertCanSee(user, staffId);
+    const today = new Date(Date.now() + 5.5 * 3_600_000).toISOString().slice(0, 10);
+    const to = String(q.to ?? today);
+    const from = String(q.from ?? `${to.slice(0, 7)}-01`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) {
+      throw new BadRequestException('from and to must be dates (YYYY-MM-DD).');
+    }
+    if (from > to) throw new BadRequestException('from must not be after to.');
+    if (from.slice(0, 7) !== to.slice(0, 7)) throw new BadRequestException('A partial slip covers days within one month.');
+    if (to > today) throw new BadRequestException('A partial slip covers days already worked.');
+    const year = Number(from.slice(0, 4));
+    const month = Number(from.slice(5, 7));
+
+    const [staff] = await this.sql<{ full_name: string; staff_code: string; series: string | null }[]>(
+      `SELECT full_name, staff_code, series::text AS series FROM staff_applicants WHERE id = $1::uuid`, staffId,
+    );
+    if (!staff) throw new NotFoundException('Staff member not found.');
+    const placements = await this.sql<{ id: string; customer_name: string | null }[]>(
+      `SELECT p.id, fc.customer_name
+         FROM placements p LEFT JOIN finance_customers fc ON fc.id = p.client_id
+        WHERE p.staff_id = $1::uuid
+        ORDER BY p.created_at`,
+      staffId,
+    );
+
+    const lines: { client_name: string | null; worked: string; gross: number; esic: number; pf: number; net: number }[] = [];
+    const problems: string[] = [];
+    for (const p of placements) {
+      let preview: Awaited<ReturnType<PayrollService['previewAttendancePayroll']>>;
+      try {
+        preview = await this.payroll.previewAttendancePayroll(p.id, month, year, { from, to });
+      } catch (e) {
+        problems.push(`${p.customer_name ?? 'A client'}: ${(e as Error).message}`);
+        continue;
+      }
+      const worked = preview.rate_basis === 'PER_DUTY'
+        ? Number(preview.duties ?? 0)
+        : preview.rate_basis === 'HOURLY' ? Number(preview.hours_worked ?? 0) : Number(preview.billable_days ?? 0);
+      if (!(worked > 0)) continue;
+      const c = preview.calculation;
+      lines.push({
+        client_name: p.customer_name,
+        worked: preview.rate_basis === 'PER_DUTY'
+          ? `${worked} ${worked === 1 ? 'duty' : 'duties'}`
+          : preview.rate_basis === 'HOURLY' ? `${worked} hours` : `${worked} of ${preview.days_in_month} days`,
+        gross: round2(preview.prorated_gross),
+        esic: round2(c.esicEmployee),
+        pf: round2(c.pfEmployee),
+        net: round2(c.netSalary),
+      });
+    }
+    const add = (k: 'gross' | 'esic' | 'pf' | 'net') => round2(lines.reduce((s, l) => s + l[k], 0));
+    const net = add('net');
+
+    const [paidEarly] = await this.sql<{ n: string }[]>(
+      `SELECT COALESCE(SUM(amount), 0)::text AS n FROM pay_adjustments
+        WHERE staff_id = $1::uuid AND kind = 'ADVANCE' AND cap_exempt
+          AND status IN ('PENDING','APPROVED','PAID') AND target_month = $2 AND target_year = $3`,
+      staffId, month, year,
+    );
+    const alreadyPaid = round2(Number(paidEarly?.n ?? 0));
+    const open = await this.openAdvance(staffId);
+
+    return {
+      partial: true,
+      staff: { id: staffId, name: staff.full_name, code: staff.staff_code, designation: designationFor(staff.series) },
+      month, year, from, to,
+      period_label: formatPeriod({ from, to }),
+      lines,
+      gross_salary: add('gross'),
+      esic_employee: add('esic'),
+      pf_employee: add('pf'),
+      net_salary: net,
+      already_paid_early: alreadyPaid,
+      payable_now: Math.max(0, round2(net - alreadyPaid)),
+      advance_balance: round2(open.toRecover),
+      problems,
+    };
+  }
+
+  async ownPartialSlip(user: Actor, q: { from?: string; to?: string }) {
+    const staff = await this.staffFor(user.id);
+    return this.partialSlip(user, staff.id, q);
+  }
+
+  /** The printable slip. */
+  async partialSlipHtml(user: Actor, staffId: string, q: { from?: string; to?: string }) {
+    const s = await this.partialSlip(user, staffId, q);
+    const supplier = await readSupplierSettings(this.dataSource);
+    const fmt = (n: number) => new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(n);
+    const esc = (v: unknown) => String(v ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c] as string));
+    const rows = s.lines.map((l) => `
+      <tr><td>${esc(l.client_name ?? '—')}</td><td>${esc(l.worked)}</td><td class="r">${fmt(l.gross)}</td>
+          <td class="r">${l.esic ? fmt(l.esic) : '—'}</td><td class="r">${l.pf ? fmt(l.pf) : '—'}</td><td class="r">${fmt(l.net)}</td></tr>`).join('');
+    return `<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Partial salary slip — ${esc(s.staff.name)} (${esc(s.period_label)})</title>
+<style>
+  *{box-sizing:border-box}
+  @page{size:A4;margin:12mm}
+  body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#0f172a;font-size:13px;margin:0;padding:24px;
+       -webkit-print-color-adjust:exact;print-color-adjust:exact}
+  @media print{body{padding:0}.slip{border:0;padding:0}}
+  .slip{max-width:760px;margin:0 auto;border:1px solid #cbd5e1;border-radius:8px;padding:20px}
+  .head{display:flex;justify-content:space-between;align-items:flex-start;border-bottom:2px solid #0f172a;padding-bottom:10px;margin-bottom:12px}
+  .co{font-weight:700;font-size:16px}
+  .ttl{font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#334155;text-align:right}
+  .tag{display:inline-block;margin-top:4px;padding:2px 8px;border:1px solid #b45309;border-radius:4px;color:#b45309;font-size:11px;font-weight:700}
+  .muted{color:#64748b;font-size:12px}
+  table{width:100%;border-collapse:collapse;margin-top:10px}
+  th,td{border:1px solid #e2e8f0;padding:6px 8px;text-align:left}
+  th{background:#f1f5f9;font-size:11px;text-transform:uppercase;letter-spacing:.04em}
+  .r{text-align:right}
+  .tot td{font-weight:700;background:#f8fafc}
+  .net{margin-top:12px;text-align:right;font-size:15px}
+  .note{margin-top:12px;padding:8px 10px;background:#fffbeb;border-left:3px solid #b45309;font-size:12px}
+  .foot{display:flex;justify-content:space-between;margin-top:16px;color:#64748b;font-size:11px}
+</style></head><body>
+<section class="slip">
+  <div class="head">
+    <div><div class="co">${esc(supplier.legalName)}</div>${supplier.address ? `<div class="muted">${esc(supplier.address)}</div>` : ''}</div>
+    <div class="ttl">Salary slip<br><span class="tag">PARTIAL — ${esc(s.period_label)}</span></div>
+  </div>
+  <div><strong>${esc(s.staff.name)}</strong> (${esc(s.staff.code)}) · ${esc(s.staff.designation)}</div>
+  <table>
+    <tr><th>Worked at</th><th>Worked</th><th class="r">Earned ₹</th><th class="r">ESIC ₹</th><th class="r">PF ₹</th><th class="r">Net ₹</th></tr>
+    ${rows || '<tr><td colspan="6">No days recorded in this period.</td></tr>'}
+    <tr class="tot"><td colspan="2">Total</td><td class="r">${fmt(s.gross_salary)}</td><td class="r">${fmt(s.esic_employee)}</td><td class="r">${fmt(s.pf_employee)}</td><td class="r">${fmt(s.net_salary)}</td></tr>
+  </table>
+  ${s.already_paid_early > 0 ? `<div class="muted" style="margin-top:8px">Already paid early this month: ₹${fmt(s.already_paid_early)}</div>` : ''}
+  ${s.advance_balance > 0 ? `<div class="muted" style="margin-top:4px">Advance still being recovered: ₹${fmt(s.advance_balance)}</div>` : ''}
+  <div class="net">Net for these days <strong>₹${fmt(s.net_salary)}</strong></div>
+  <div class="note">This is a statement of the days above, not a payment. The month's final slip is the settled figure.</div>
+  <div class="foot"><span>Generated ${esc(new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }))}</span><span>Computer-generated — no signature required</span></div>
+</section>
+</body></html>`;
+  }
+
+  async ownPartialSlipHtml(user: Actor, q: { from?: string; to?: string }) {
+    const staff = await this.staffFor(user.id);
+    return this.partialSlipHtml(user, staff.id, q);
   }
 
   private async notifyStaff(

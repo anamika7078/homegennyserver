@@ -1,5 +1,6 @@
-import { Body, Controller, Get, Param, Post, Query, Req } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Query, Req, Res } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
+import type { Response } from 'express';
 import { Roles, UserRole } from '../auth/decorators/roles.decorator';
 import { PayLedgerService } from './pay-ledger.service';
 
@@ -111,6 +112,50 @@ export class PayLedgerController {
   @ApiOperation({ summary: 'Admin: write off what is left of a paid advance, with a reason' })
   writeOffAdvance(@Req() req: Req, @Param('id') id: string, @Body() body: { reason?: string }) {
     return this.svc.writeOffAdvance(req.user, id, body?.reason);
+  }
+
+  @Get('finance/staff/:staffId/partial-slip')
+  @Roles(UserRole.FINANCE, UserRole.ADMIN, UserRole.HR, UserRole.BM, UserRole.RM)
+  @ApiOperation({
+    summary: 'What a staff member earned for some days of a month: a statement, nothing is written',
+    description:
+      '?from=YYYY-MM-DD&to=YYYY-MM-DD, within one month (default: the 1st to today). lines[] per house, gross_salary, ' +
+      'esic_employee, pf_employee, net_salary, already_paid_early, payable_now. To pay against it, POST /finance/advances ' +
+      'with earned_from, earned_to and amount.',
+  })
+  @ApiQuery({ name: 'from', required: false }) @ApiQuery({ name: 'to', required: false })
+  partialSlip(@Req() req: Req, @Param('staffId') staffId: string, @Query() q: { from?: string; to?: string }) {
+    return this.svc.partialSlip(req.user, staffId, q);
+  }
+
+  @Get('finance/staff/:staffId/partial-slip/print')
+  @Roles(UserRole.FINANCE, UserRole.ADMIN, UserRole.HR, UserRole.BM, UserRole.RM)
+  @ApiOperation({ summary: 'The partial salary slip as a printable page (HTML, A4), marked PARTIAL' })
+  @ApiQuery({ name: 'from', required: false }) @ApiQuery({ name: 'to', required: false })
+  async partialSlipPrint(@Req() req: Req, @Param('staffId') staffId: string, @Query() q: { from?: string; to?: string }, @Res() res: Response) {
+    const html = await this.svc.partialSlipHtml(req.user, staffId, q);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(html);
+  }
+
+  @Get('me/partial-slip')
+  @Roles(UserRole.STAFF)
+  @ApiTags('Staff Mobile App')
+  @ApiOperation({ summary: 'What I have earned for some days: ?from=&to= (default the 1st to today). Same shape as the Finance view.' })
+  @ApiQuery({ name: 'from', required: false }) @ApiQuery({ name: 'to', required: false })
+  ownPartialSlip(@Req() req: Req, @Query() q: { from?: string; to?: string }) {
+    return this.svc.ownPartialSlip(req.user, q);
+  }
+
+  @Get('me/partial-slip/print')
+  @Roles(UserRole.STAFF)
+  @ApiTags('Staff Mobile App')
+  @ApiOperation({ summary: 'My partial salary slip as a printable page (HTML)' })
+  @ApiQuery({ name: 'from', required: false }) @ApiQuery({ name: 'to', required: false })
+  async ownPartialSlipPrint(@Req() req: Req, @Query() q: { from?: string; to?: string }, @Res() res: Response) {
+    const html = await this.svc.ownPartialSlipHtml(req.user, q);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(html);
   }
 
   @Get('me/advances')
