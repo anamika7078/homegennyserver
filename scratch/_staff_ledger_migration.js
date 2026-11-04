@@ -61,6 +61,8 @@ const STEPS = [
   { label: 'payroll_records.incentive_esic_employer', sql: `ALTER TABLE payroll_records ADD COLUMN IF NOT EXISTS incentive_esic_employer NUMERIC(12,2) NOT NULL DEFAULT 0` },
   // Earned wages paid early are recovered whole: the legal cap on deductions is about loans.
   { label: 'pay_adjustments.cap_exempt', sql: `ALTER TABLE pay_adjustments ADD COLUMN IF NOT EXISTS cap_exempt BOOLEAN NOT NULL DEFAULT false` },
+  // Part of the open advance taken from the final settlement instead of a salary.
+  { label: 'exit_settlements.advance_recovered', sql: `ALTER TABLE exit_settlements ADD COLUMN IF NOT EXISTS advance_recovered NUMERIC(12,2) NOT NULL DEFAULT 0` },
 ];
 
 (async () => {

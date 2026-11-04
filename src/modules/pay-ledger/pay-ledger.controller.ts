@@ -54,4 +54,78 @@ export class PayLedgerController {
   cancelIncentive(@Req() req: Req, @Param('id') id: string, @Body() body: { reason?: string }) {
     return this.svc.cancelIncentive(req.user, id, body?.reason);
   }
+
+  @Post('finance/advances')
+  @Roles(UserRole.RM, UserRole.BM, UserRole.FINANCE, UserRole.ADMIN)
+  @ApiOperation({
+    summary: 'Request an advance for a caregiver or cook',
+    description:
+      'Body { staff_id, amount, reason, instalments? (1–3, default 1) }. Capped at the configured share of a month\'s ' +
+      'earnings (default 50%), one open advance at a time. PENDING → approve → pay (Finance) → recovered from salary.',
+  })
+  requestAdvance(@Req() req: Req, @Body() body: Record<string, unknown>) {
+    return this.svc.requestAdvance(req.user, body);
+  }
+
+  @Get('finance/advances')
+  @Roles(UserRole.FINANCE, UserRole.ADMIN, UserRole.BM)
+  @ApiOperation({ summary: 'Advances with recovered, left_to_recover and written_off, newest first' })
+  @ApiQuery({ name: 'status', required: false }) @ApiQuery({ name: 'staff_id', required: false })
+  listAdvances(@Query() q: { status?: string; staff_id?: string }) {
+    return this.svc.listAdvances(q);
+  }
+
+  @Post('finance/advances/:id/approve')
+  @Roles(UserRole.FINANCE, UserRole.ADMIN)
+  @ApiOperation({ summary: 'Approve a requested advance' })
+  approveAdvance(@Req() req: Req, @Param('id') id: string) {
+    return this.svc.approveAdvance(req.user, id);
+  }
+
+  @Post('finance/advances/:id/reject')
+  @Roles(UserRole.FINANCE, UserRole.ADMIN)
+  @ApiOperation({ summary: 'Refuse a request, with a reason. Only before it is paid.' })
+  rejectAdvance(@Req() req: Req, @Param('id') id: string, @Body() body: { reason?: string }) {
+    return this.svc.closeAdvance(req.user, id, 'REJECTED', body?.reason);
+  }
+
+  @Post('finance/advances/:id/cancel')
+  @Roles(UserRole.RM, UserRole.BM, UserRole.FINANCE, UserRole.ADMIN)
+  @ApiOperation({ summary: 'Withdraw a request, with a reason. Only before it is paid.' })
+  cancelAdvance(@Req() req: Req, @Param('id') id: string, @Body() body: { reason?: string }) {
+    return this.svc.closeAdvance(req.user, id, 'CANCELLED', body?.reason);
+  }
+
+  @Post('finance/advances/:id/pay')
+  @Roles(UserRole.FINANCE, UserRole.ADMIN)
+  @ApiOperation({
+    summary: 'Record that the advance was paid',
+    description: 'Body { mode: BANK | UPI | CASH, reference (UTR, not needed for CASH) }. Creates the recovery schedule, starting with this month\'s payroll.',
+  })
+  payAdvance(@Req() req: Req, @Param('id') id: string, @Body() body: { mode?: string; reference?: string }) {
+    return this.svc.payAdvance(req.user, id, body ?? {});
+  }
+
+  @Post('finance/advances/:id/write-off')
+  @Roles(UserRole.ADMIN)
+  @ApiOperation({ summary: 'Admin: write off what is left of a paid advance, with a reason' })
+  writeOffAdvance(@Req() req: Req, @Param('id') id: string, @Body() body: { reason?: string }) {
+    return this.svc.writeOffAdvance(req.user, id, body?.reason);
+  }
+
+  @Get('me/advances')
+  @Roles(UserRole.STAFF)
+  @ApiTags('Staff Mobile App')
+  @ApiOperation({ summary: 'My advances: amount, recovered, left_to_recover; balance, can_request and max_amount' })
+  myAdvances(@Req() req: Req) {
+    return this.svc.myAdvances(req.user);
+  }
+
+  @Post('me/advances')
+  @Roles(UserRole.STAFF)
+  @ApiTags('Staff Mobile App')
+  @ApiOperation({ summary: 'Ask for an advance: { amount, reason, instalments? (1–3) }' })
+  requestOwnAdvance(@Req() req: Req, @Body() body: Record<string, unknown>) {
+    return this.svc.requestOwnAdvance(req.user, body);
+  }
 }

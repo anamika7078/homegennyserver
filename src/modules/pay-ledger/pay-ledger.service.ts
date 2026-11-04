@@ -1,7 +1,8 @@
 import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { DataSource } from 'typeorm';
 import { PrismaService } from '../../prisma/prisma.service';
-import { syncPayrollLedger } from '../../common/finance/pay-ledger';
+import { readPayLedgerSettings, syncPayrollLedger } from '../../common/finance/pay-ledger';
 
 type Actor = { id: string; role: string };
 
@@ -222,5 +223,247 @@ export class PayLedgerService {
       if (a.applied_payroll_id) await syncPayrollLedger(m, a.applied_payroll_id);
       return { id, status: 'CANCELLED' };
     });
+  }
+
+  // ── Advances ───────────────────────────────────────────────────────────
+
+  /**
+   * What a staff member earns in a month, to measure an advance against. The
+   * agreed salary where there is one; a per-duty placement as thirty duties;
+   * otherwise (hourly) what their latest month of payroll actually came to.
+   */
+  async monthlyEarnings(staffId: string): Promise<number> {
+    const placements = await this.sql<{ staff_salary: string | null; duty_rate: string | null }[]>(
+      `SELECT staff_salary::text, duty_rate::text FROM placements
+        WHERE staff_id = $1::uuid AND status IN ('CONFIRMED','TRIAL')`,
+      staffId,
+    );
+    const agreed = placements.reduce((s, p) => {
+      const salary = Number(p.staff_salary ?? 0);
+      return s + (salary > 0 ? salary : Number(p.duty_rate ?? 0) * 30);
+    }, 0);
+    if (agreed > 0) return round2(agreed);
+    const [latest] = await this.sql<{ gross: string }[]>(
+      `SELECT SUM(gross_salary)::text AS gross FROM payroll_records
+        WHERE staff_id = $1::uuid
+        GROUP BY period_year, period_month
+        ORDER BY period_year DESC, period_month DESC LIMIT 1`,
+      staffId,
+    );
+    return round2(Number(latest?.gross ?? 0));
+  }
+
+  /** Money out or on its way, not yet recovered. */
+  private async openAdvance(staffId: string) {
+    const [row] = await this.sql<{ requested: string; to_recover: string }[]>(
+      `SELECT COALESCE(SUM(amount) FILTER (WHERE kind = 'ADVANCE' AND status IN ('PENDING','APPROVED')), 0)::text AS requested,
+              COALESCE(SUM(amount) FILTER (WHERE kind = 'ADVANCE_RECOVERY' AND status = 'PENDING'), 0)::text AS to_recover
+         FROM pay_adjustments WHERE staff_id = $1::uuid`,
+      staffId,
+    );
+    return { requested: Number(row?.requested ?? 0), toRecover: Number(row?.to_recover ?? 0) };
+  }
+
+  /** A request for an advance, from the RM's side or the staff member's own app. */
+  async requestAdvance(user: Actor, body: { staff_id?: string; amount?: unknown; reason?: string; instalments?: unknown }) {
+    const staffId = String(body.staff_id ?? '');
+    if (!staffId) throw new BadRequestException('staff_id is required.');
+    if (user.role !== 'STAFF') await this.assertCanSee(user, staffId);
+    const amount = round2(Number(body.amount));
+    if (!(amount > 0)) throw new BadRequestException('amount must be more than 0.');
+    const reason = String(body.reason ?? '').trim();
+    if (reason.length < 3) throw new BadRequestException('Say what the advance is for (at least 3 characters).');
+    const instalments = body.instalments == null || body.instalments === '' ? 1 : Number(body.instalments);
+    if (!Number.isInteger(instalments) || instalments < 1 || instalments > 3) {
+      throw new BadRequestException('Recovery is in one go or up to 3 instalments.');
+    }
+    const open = await this.openAdvance(staffId);
+    if (open.requested > 0 || open.toRecover > 0) {
+      throw new BadRequestException(
+        `There is already an open advance (₹${(open.requested + open.toRecover).toLocaleString('en-IN')}). It has to be recovered first.`,
+      );
+    }
+    const settings = await readPayLedgerSettings(this.dataSource);
+    const earnings = await this.monthlyEarnings(staffId);
+    if (!(earnings > 0)) throw new BadRequestException('No salary on record for this staff member, so no advance can be measured against it.');
+    const cap = round2(earnings * (settings.advanceCapPct / 100));
+    if (amount > cap) {
+      throw new BadRequestException(
+        `The most that can be advanced is ₹${cap.toLocaleString('en-IN')} (${settings.advanceCapPct}% of a month's ₹${earnings.toLocaleString('en-IN')}).`,
+      );
+    }
+    const [row] = await this.dataSource.query(
+      `INSERT INTO pay_adjustments (staff_id, amount, kind, status, reason, instalments, created_by)
+       VALUES ($1, $2, 'ADVANCE', 'PENDING', $3, $4, $5) RETURNING id, status`,
+      [staffId, amount, reason, instalments, user.id],
+    ) as { id: string; status: string }[];
+    this.logger.log(`[ADVANCE] ₹${amount} requested for staff ${staffId} by ${user.id}`);
+    return { id: row.id, status: row.status, amount, instalments, cap, monthly_earnings: earnings };
+  }
+
+  /** The staff member's own request, from the app. */
+  async requestOwnAdvance(user: Actor, body: { amount?: unknown; reason?: string; instalments?: unknown }) {
+    const staff = await this.staffFor(user.id);
+    return this.requestAdvance(user, { ...body, staff_id: staff.id });
+  }
+
+  private async staffFor(userId: string) {
+    const [s] = await this.sql<{ id: string }[]>(`SELECT id FROM staff_applicants WHERE user_id = $1::uuid`, userId);
+    if (!s) throw new NotFoundException('No staff profile on this login.');
+    return s;
+  }
+
+  private async advanceFor(m: { query: (q: string, p?: unknown[]) => Promise<unknown> }, id: string) {
+    const [a] = await m.query(
+      `SELECT id, staff_id, amount, status, reason, instalments, cap_exempt
+         FROM pay_adjustments WHERE id = $1 AND kind = 'ADVANCE' FOR UPDATE`,
+      [id],
+    ) as { id: string; staff_id: string; amount: string; status: string; reason: string; instalments: number | null; cap_exempt: boolean }[];
+    if (!a) throw new NotFoundException('Advance not found.');
+    return a;
+  }
+
+  async approveAdvance(user: Actor, id: string) {
+    return this.dataSource.transaction(async (m) => {
+      const a = await this.advanceFor(m, id);
+      if (a.status !== 'PENDING') throw new BadRequestException(`This advance is ${a.status.toLowerCase()}.`);
+      await m.query(`UPDATE pay_adjustments SET status = 'APPROVED', approved_by = $2, approved_at = NOW() WHERE id = $1`, [id, user.id]);
+      return { id, status: 'APPROVED' };
+    });
+  }
+
+  /** Stops a request before any money moves. Reject is Finance saying no; cancel is it being withdrawn. */
+  async closeAdvance(user: Actor, id: string, status: 'REJECTED' | 'CANCELLED', reason?: string) {
+    const why = String(reason ?? '').trim();
+    if (why.length < 3) throw new BadRequestException('Say why.');
+    return this.dataSource.transaction(async (m) => {
+      const a = await this.advanceFor(m, id);
+      if (!['PENDING', 'APPROVED'].includes(a.status)) {
+        throw new BadRequestException(`This advance is ${a.status.toLowerCase()}; it can only be stopped before it is paid.`);
+      }
+      await m.query(
+        `UPDATE pay_adjustments SET status = $4, closed_by = $2, closed_at = NOW(), close_reason = $3 WHERE id = $1`,
+        [id, user.id, why, status],
+      );
+      await this.notifyStaff(m, a.staff_id, status === 'REJECTED' ? 'Advance not approved' : 'Advance cancelled', `Your advance request of ₹${Number(a.amount).toLocaleString('en-IN')}: ${why}`, 'ADVANCE_CLOSED', { advance_id: id });
+      return { id, status };
+    });
+  }
+
+  /**
+   * Records that the money went out, and from that moment what is owed back: one
+   * recovery row per instalment, the first on this month's payroll. Equal parts,
+   * with any odd paise on the first.
+   */
+  async payAdvance(user: Actor, id: string, body: { mode?: string; reference?: string }) {
+    const mode = String(body.mode ?? '').toUpperCase();
+    if (!['BANK', 'UPI', 'CASH'].includes(mode)) throw new BadRequestException('mode must be BANK, UPI or CASH.');
+    const reference = String(body.reference ?? '').trim();
+    if (mode !== 'CASH' && reference.length < 4) throw new BadRequestException('Give the UTR or transaction reference.');
+    return this.dataSource.transaction(async (m) => {
+      const a = await this.advanceFor(m, id);
+      if (a.status !== 'APPROVED') throw new BadRequestException(`This advance is ${a.status.toLowerCase()}; approve it before paying.`);
+      await m.query(
+        `UPDATE pay_adjustments SET status = 'PAID', paid_by = $2, paid_at = NOW(), payout_mode = $3, payout_ref = $4 WHERE id = $1`,
+        [id, user.id, mode, reference || null],
+      );
+      const amount = Number(a.amount);
+      const count = a.instalments && a.instalments > 0 ? a.instalments : 1;
+      const each = Math.floor((amount / count) * 100) / 100;
+      const first = round2(amount - each * (count - 1));
+      const now = istMonth();
+      for (let i = 0; i < count; i++) {
+        const when = now.year * 12 + (now.month - 1) + i;
+        await m.query(
+          `INSERT INTO pay_adjustments (staff_id, amount, kind, status, reason, parent_id, target_month, target_year, cap_exempt, created_by)
+           VALUES ($1, $2, 'ADVANCE_RECOVERY', 'PENDING', $3, $4, $5, $6, $7, $8)`,
+          [a.staff_id, i === 0 ? first : each,
+            count > 1 ? `Advance recovery ${i + 1} of ${count}: ${a.reason}` : `Advance recovery: ${a.reason}`,
+            id, (when % 12) + 1, Math.floor(when / 12), a.cap_exempt, user.id],
+        );
+      }
+      await this.notifyStaff(m, a.staff_id, 'Advance paid', `₹${amount.toLocaleString('en-IN')} advance paid${reference ? ` (ref ${reference})` : ''}. It will be recovered from your salary${count > 1 ? ` over ${count} months` : ''}.`, 'ADVANCE_PAID', { advance_id: id });
+      this.logger.log(`[ADVANCE] ₹${amount} paid to staff ${a.staff_id}, ${mode}, by ${user.id}`);
+      return { id, status: 'PAID', instalments: count };
+    });
+  }
+
+  /** Writes off what is left of a paid advance. The loss shows on the P&L. */
+  async writeOffAdvance(user: Actor, id: string, reason?: string) {
+    const why = String(reason ?? '').trim();
+    if (why.length < 5) throw new BadRequestException('Say why it is being written off (at least 5 characters).');
+    return this.dataSource.transaction(async (m) => {
+      const a = await this.advanceFor(m, id);
+      if (a.status !== 'PAID') throw new BadRequestException(`This advance is ${a.status.toLowerCase()}; only a paid one can be written off.`);
+      const [left] = await m.query(
+        `SELECT COALESCE(SUM(amount), 0)::text AS n FROM pay_adjustments
+          WHERE parent_id = $1 AND kind = 'ADVANCE_RECOVERY' AND status = 'PENDING'`,
+        [id],
+      ) as { n: string }[];
+      const amount = Number(left?.n ?? 0);
+      if (!(amount > 0)) throw new BadRequestException('Nothing is left to recover on this advance.');
+      await m.query(
+        `UPDATE pay_adjustments SET status = 'WRITTEN_OFF', closed_by = $2, closed_at = NOW(), close_reason = $3
+          WHERE parent_id = $1 AND kind = 'ADVANCE_RECOVERY' AND status = 'PENDING'`,
+        [id, user.id, why],
+      );
+      await m.query(`UPDATE pay_adjustments SET closed_by = $2, closed_at = NOW(), close_reason = $3 WHERE id = $1`, [id, user.id, why]);
+      this.logger.log(`[ADVANCE] ₹${amount} written off on ${id} by ${user.id}`);
+      return { id, written_off: round2(amount) };
+    });
+  }
+
+  /** Advances with what has been recovered and what is left. */
+  async listAdvances(q: { status?: string; staff_id?: string }, staffId?: string) {
+    const rows = await this.sql<Record<string, unknown>[]>(
+      `SELECT a.id, a.staff_id, sa.full_name AS staff_name, sa.staff_code, a.amount::float AS amount, a.status, a.reason,
+              a.instalments, a.cap_exempt, a.payout_mode, a.payout_ref, a.approved_at, a.paid_at, a.closed_at, a.close_reason,
+              a.created_at, u.full_name AS requested_by_name,
+              COALESCE(rec.recovered, 0)::float AS recovered,
+              COALESCE(rec.left_to_recover, 0)::float AS left_to_recover,
+              COALESCE(rec.written_off, 0)::float AS written_off
+         FROM pay_adjustments a
+         JOIN staff_applicants sa ON sa.id = a.staff_id
+         LEFT JOIN users u ON u.id = a.created_by
+         LEFT JOIN LATERAL (
+           SELECT SUM(r.amount) FILTER (WHERE r.status = 'APPLIED') AS recovered,
+                  SUM(r.amount) FILTER (WHERE r.status = 'PENDING') AS left_to_recover,
+                  SUM(r.amount) FILTER (WHERE r.status = 'WRITTEN_OFF') AS written_off
+             FROM pay_adjustments r WHERE r.parent_id = a.id AND r.kind = 'ADVANCE_RECOVERY'
+         ) rec ON true
+        WHERE a.kind = 'ADVANCE'
+          AND ($1::text IS NULL OR a.status = $1)
+          AND ($2::uuid IS NULL OR a.staff_id = $2::uuid)
+        ORDER BY a.created_at DESC
+        LIMIT 500`,
+      q.status ? q.status.toUpperCase() : null, staffId ?? q.staff_id ?? null,
+    );
+    return { items: rows };
+  }
+
+  /** The staff app's view: my advances, and the most I can ask for today. */
+  async myAdvances(user: Actor) {
+    const staff = await this.staffFor(user.id);
+    const { items } = await this.listAdvances({}, staff.id);
+    const settings = await readPayLedgerSettings(this.dataSource);
+    const earnings = await this.monthlyEarnings(staff.id);
+    const open = await this.openAdvance(staff.id);
+    return {
+      items,
+      balance: round2(open.toRecover),
+      can_request: !(open.requested > 0 || open.toRecover > 0) && earnings > 0,
+      max_amount: round2(earnings * (settings.advanceCapPct / 100)),
+    };
+  }
+
+  private async notifyStaff(
+    m: { query: (q: string, p?: unknown[]) => Promise<unknown> },
+    staffId: string, title: string, body: string, template: string, payload: Record<string, unknown>,
+  ) {
+    const [s] = await m.query(`SELECT user_id FROM staff_applicants WHERE id = $1`, [staffId]) as { user_id: string | null }[];
+    if (!s?.user_id) return;
+    await this.prisma.notification
+      .create({ data: { userId: s.user_id, title, body, template, payload: payload as Prisma.InputJsonValue, channel: 'IN_APP', status: 'SENT', sentAt: new Date() } })
+      .catch((e: Error) => this.logger.warn(`notify ${template}: ${e.message}`));
   }
 }

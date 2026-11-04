@@ -225,7 +225,18 @@ export class ExitSettlementService {
       : 0;
     const depositRefund = band.depositAction === 'REFUND' ? depositHeld : 0;
 
-    const netToStaff = round2(finalMonthAmount + goodwill + depositRefund);
+    // An advance still being recovered comes out of what the staff member is
+    // owed here. What this cannot cover stays open on the ledger, in view.
+    const [adv] = await this.dataSource.query<{ n: string }[]>(
+      `SELECT COALESCE(SUM(amount), 0)::text AS n FROM pay_adjustments
+        WHERE staff_id = $1 AND kind = 'ADVANCE_RECOVERY' AND status = 'PENDING'`,
+      [p.staff_id],
+    );
+    const advanceBalance = round2(parseFloat(adv?.n ?? '0'));
+    const owedBeforeAdvance = round2(finalMonthAmount + goodwill + depositRefund);
+    const advanceRecovered = Math.min(advanceBalance, owedBeforeAdvance);
+
+    const netToStaff = round2(owedBeforeAdvance - advanceRecovered);
     const netFromClient = cancellationFee;
 
     return {
@@ -256,6 +267,9 @@ export class ExitSettlementService {
       deposit_amount: depositHeld,
       deposit_action: band.depositAction,
       deposit_refund_amount: depositRefund,
+      advance_balance: advanceBalance,
+      advance_recovered: advanceRecovered,
+      advance_left_open: round2(advanceBalance - advanceRecovered),
       net_payable_to_staff: netToStaff,
       net_receivable_from_client: netFromClient,
       breakdown: {
@@ -263,6 +277,7 @@ export class ExitSettlementService {
           { label: `Final month (${finalMonthDays} day${finalMonthDays === 1 ? '' : 's'} worked)`, amount: finalMonthAmount },
           { label: `Goodwill (${band.goodwillDays} days)`, amount: goodwill },
           { label: band.depositAction === 'REFUND' ? 'Deposit refund' : 'Deposit forfeited', amount: depositRefund },
+          ...(advanceRecovered > 0 ? [{ label: 'Advance recovered', amount: -advanceRecovered }] : []),
         ],
         client_side: [
           { label: `Cancellation fee (${band.feeDays} days salary)`, amount: cancellationFee },
@@ -299,8 +314,8 @@ export class ExitSettlementService {
           final_month_days, final_month_amount,
           deposit_amount, deposit_action, deposit_refund_amount,
           net_payable_to_staff, net_receivable_from_client,
-          status, breakdown, created_by)
-       VALUES (gen_random_uuid(), $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,'DRAFT',$21::jsonb,$22)
+          status, breakdown, created_by, advance_recovered)
+       VALUES (gen_random_uuid(), $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,'DRAFT',$21::jsonb,$22,$23)
        RETURNING *`,
       [
         p.placement_id, p.staff_id, p.client_id, p.exit_date, p.exit_reason, args.scenarioCode ?? null,
@@ -310,7 +325,7 @@ export class ExitSettlementService {
         p.final_month_days, p.final_month_amount,
         p.deposit_amount, p.deposit_action, p.deposit_refund_amount,
         p.net_payable_to_staff, p.net_receivable_from_client,
-        JSON.stringify(p.breakdown), args.actorId ?? null,
+        JSON.stringify(p.breakdown), args.actorId ?? null, p.advance_recovered,
       ],
     );
 
@@ -347,9 +362,9 @@ export class ExitSettlementService {
   async settle(id: string, actorId?: string) {
     const rows = await this.dataSource.query<{
       id: string; status: string; staff_id: string; deposit_action: string;
-      deposit_refund_amount: string; fee_band: string;
+      deposit_refund_amount: string; fee_band: string; advance_recovered: string | null;
     }[]>(
-      `SELECT id, status, staff_id, deposit_action, deposit_refund_amount, fee_band
+      `SELECT id, status, staff_id, deposit_action, deposit_refund_amount, fee_band, advance_recovered
        FROM exit_settlements WHERE id = $1`,
       [id],
     );
@@ -375,6 +390,8 @@ export class ExitSettlementService {
         ],
       );
 
+      await this.recoverAdvanceAtExit(manager, s.staff_id, parseFloat(s.advance_recovered ?? '0'), id);
+
       const [row] = await manager.query<Record<string, unknown>[]>(
         `UPDATE exit_settlements SET status = 'SETTLED', settled_at = NOW(), updated_at = NOW()
          WHERE id = $1 RETURNING *`,
@@ -383,6 +400,45 @@ export class ExitSettlementService {
       this.logger.log(`[EXIT_SETTLEMENT] ${id} settled, deposit ${depositEvent}`);
       return row;
     });
+  }
+
+  /**
+   * Closes the recovery rows the settlement took, oldest first. They are APPLIED
+   * with no payroll row, and close_reason names the settlement. A row only partly
+   * covered is split, and the rest stays PENDING.
+   */
+  private async recoverAdvanceAtExit(
+    manager: { query: (q: string, p?: unknown[]) => Promise<unknown> },
+    staffId: string, amount: number, settlementId: string,
+  ) {
+    let left = round2(amount);
+    if (!(left > 0)) return;
+    const rows = await manager.query(
+      `SELECT id, amount, reason, parent_id, target_month, target_year, cap_exempt, created_by
+         FROM pay_adjustments
+        WHERE staff_id = $1 AND kind = 'ADVANCE_RECOVERY' AND status = 'PENDING'
+        ORDER BY target_year NULLS LAST, target_month NULLS LAST, created_at
+        FOR UPDATE`,
+      [staffId],
+    ) as { id: string; amount: string; reason: string; parent_id: string | null; target_month: number | null; target_year: number | null; cap_exempt: boolean; created_by: string | null }[];
+    for (const r of rows) {
+      if (left <= 0) break;
+      const value = parseFloat(r.amount);
+      const taken = Math.min(value, left);
+      if (taken < value) {
+        await manager.query(`UPDATE pay_adjustments SET amount = $2 WHERE id = $1`, [r.id, taken]);
+        await manager.query(
+          `INSERT INTO pay_adjustments (staff_id, amount, kind, status, reason, parent_id, target_month, target_year, cap_exempt, created_by)
+           VALUES ($1, $2, 'ADVANCE_RECOVERY', 'PENDING', $3, $4, $5, $6, $7, $8)`,
+          [staffId, round2(value - taken), r.reason, r.parent_id, r.target_month, r.target_year, r.cap_exempt, r.created_by],
+        );
+      }
+      await manager.query(
+        `UPDATE pay_adjustments SET status = 'APPLIED', applied_at = NOW(), close_reason = $2 WHERE id = $1`,
+        [r.id, `Recovered in exit settlement ${settlementId}`],
+      );
+      left = round2(left - taken);
+    }
   }
 
   async list(status?: string) {

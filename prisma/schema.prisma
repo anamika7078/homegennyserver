@@ -2416,10 +2416,12 @@ model ExitSettlement {
   depositRefundAmount     Decimal   @default(0) @map("deposit_refund_amount") @db.Decimal(10, 2)
   netPayableToStaff       Decimal   @default(0) @map("net_payable_to_staff") @db.Decimal(10, 2)
   netReceivableFromClient Decimal   @default(0) @map("net_receivable_from_client") @db.Decimal(10, 2)
+  /// The part of an open advance taken out of net_payable_to_staff.
+  advanceRecovered        Decimal   @default(0) @map("advance_recovered") @db.Decimal(12, 2)
   status                  String    @default("DRAFT") @db.VarChar(20)
   approvedBy              String?   @map("approved_by") @db.Uuid
   approvedAt              DateTime? @map("approved_at") @db.Timestamptz(6)
-  settledAt               DateTime? @map("settled_at") @db.Timestamptz(6)
+  settledAt              DateTime? @map("settled_at") @db.Timestamptz(6)
   breakdown               Json      @default("{}")
   createdBy               String?   @map("created_by") @db.Uuid
   createdAt               DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
