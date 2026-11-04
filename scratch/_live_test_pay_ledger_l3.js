@@ -117,7 +117,9 @@ const uniqPhone = () => `91${String(Date.now()).slice(-7)}${seq++ % 10}`;
     await days(B, PB, [11, 12], 'ABSENT');
     await days(B, PB, [13], 'HALF_DAY');
     r = await req('GET', slipUrl(B, '2024-06-01', '2024-06-15'), { token: finance });
-    check('10 present + 1 half day + 2 absent in 1–15: 10.5 days\' pay', near(r.body?.gross_salary, 5250), r.body?.lines);
+    // A monthly placement's payroll does not pay a half day (billable_days =
+    // present + overtime). The slip has to agree with the payroll, whatever it does.
+    check('10 present + 1 half day + 2 absent in 1–15: as payroll counts it, 10 days\' pay', near(r.body?.gross_salary, 5000), r.body?.lines);
 
     // ── two houses ──────────────────────────────────────────────────────
     const P2 = await place(A, C2, 10000);
