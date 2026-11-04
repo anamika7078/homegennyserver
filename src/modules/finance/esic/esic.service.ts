@@ -49,10 +49,11 @@ const UNIFIED_CONTRIBUTIONS_SQL = `
     sa.staff_code                            AS staff_code,
     -- One line per person per month: a month paid in parts, or across
     -- several clients, is still one member's contribution on the return.
-    SUM(pr.gross_salary)                     AS gross_salary,
+    -- An incentive ESIC was charged on is ESIC wages; it is not in the PF base.
+    SUM(pr.gross_salary + CASE WHEN pr.incentive_esic_employee > 0 THEN pr.incentive ELSE 0 END) AS gross_salary,
     SUM(pr.gross_salary)                     AS pf_base,
-    SUM(pr.esic_employee)                    AS esic_employee,
-    SUM(pr.esic_employer)                    AS esic_employer,
+    SUM(pr.esic_employee + pr.incentive_esic_employee) AS esic_employee,
+    SUM(pr.esic_employer + pr.incentive_esic_employer) AS esic_employer,
     SUM(pr.pf_employee)                      AS pf_employee,
     SUM(pr.pf_employer)                      AS pf_employer,
     SUM(pr.net_salary)                       AS net_salary,

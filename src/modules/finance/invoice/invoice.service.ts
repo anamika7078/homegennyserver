@@ -362,7 +362,7 @@ export class FinanceInvoiceService {
               pr.duty_billing_rate::text AS duty_billing_rate,
               p.shift_hours::text AS shift_hours,
               (SELECT COALESCE(SUM(ii.amount), 0) FROM invoice_items ii
-                WHERE ii.invoice_id = $1 AND ii.staff_id = pr.staff_id)::text AS amount,
+                WHERE ii.invoice_id = $1 AND ii.staff_id = pr.staff_id AND ii.description NOT LIKE '% — Incentive')::text AS amount,
               sa.staff_code
          FROM payroll_records pr
          JOIN placements p ON p.id = pr.placement_id
@@ -377,7 +377,7 @@ export class FinanceInvoiceService {
               v.row->>'rate_basis', v.row->>'duties', v.row->>'duty_billing_rate',
               p.shift_hours::text,
               (SELECT COALESCE(SUM(ii.amount), 0) FROM invoice_items ii
-                WHERE ii.invoice_id = $1 AND ii.staff_id = v.staff_id)::text,
+                WHERE ii.invoice_id = $1 AND ii.staff_id = v.staff_id AND ii.description NOT LIKE '% — Incentive')::text,
               sa.staff_code
          FROM payroll_records_voided v
          JOIN placements p ON p.id = v.placement_id
@@ -392,8 +392,17 @@ export class FinanceInvoiceService {
     });
     if (!rows.length) return null;
 
+    // A client-funded incentive is its own line: inside a duty line's amount it
+    // would break that line's "duties × rate" working.
+    const incentives = await this.dataSource.query<{ description: string; amount: string }[]>(
+      `SELECT description, amount FROM invoice_items
+        WHERE invoice_id = $1 AND description LIKE '% — Incentive'
+        ORDER BY sort_order`,
+      [invoiceId],
+    );
+
     const { days } = periodRange(month, year);
-    return buildServiceLines(
+    const lines = buildServiceLines(
       rows.map((r) => ({
         staff_name: r.staff_name,
         series: r.series,
@@ -409,6 +418,7 @@ export class FinanceInvoiceService {
       })),
       days,
     );
+    return [...lines, ...incentives.map((i) => ({ strength: 1, description: i.description, amount: Number(i.amount) }))];
   }
 
   /**
@@ -701,6 +711,8 @@ export class FinanceInvoiceService {
       hours_worked: string | null; hourly_rate: string | null;
       gross_salary: string; esic_employee: string; pf_employee: string; net_salary: string;
       arrears: string | null; arrears_note: string | null;
+      incentive: string | null; incentive_note: string | null; incentive_esic_employee: string | null;
+      advance_recovery: string | null; advance_recovery_note: string | null;
       bank_account: string | null; bank_ifsc: string | null;
     }[]>(
       `SELECT sa.full_name AS staff_name, sa.staff_code, sa.series::text AS series,
@@ -708,6 +720,7 @@ export class FinanceInvoiceService {
               COALESCE(p.trial_start_date, p.confirmed_at::date) AS join_date,
               pr.duties, pr.duty_rate, pr.shift_days, pr.hours_worked, pr.hourly_rate,
               pr.gross_salary, pr.esic_employee, pr.pf_employee, pr.net_salary, pr.arrears, pr.arrears_note,
+              pr.incentive, pr.incentive_note, pr.incentive_esic_employee, pr.advance_recovery, pr.advance_recovery_note,
               sba.account_number AS bank_account, sba.ifsc AS bank_ifsc
          FROM payroll_records pr
          JOIN placements p ON p.id = pr.placement_id
@@ -727,6 +740,7 @@ export class FinanceInvoiceService {
                 COALESCE(p.trial_start_date, p.confirmed_at::date) AS join_date,
                 pr.duties, pr.duty_rate, pr.shift_days, pr.hours_worked, pr.hourly_rate,
                 pr.gross_salary, pr.esic_employee, pr.pf_employee, pr.net_salary, pr.arrears, pr.arrears_note,
+              pr.incentive, pr.incentive_note, pr.incentive_esic_employee, pr.advance_recovery, pr.advance_recovery_note,
                 NULL AS bank_account, NULL AS bank_ifsc
            FROM payroll_records pr
            JOIN placements p ON p.id = pr.placement_id
@@ -789,6 +803,12 @@ export class FinanceInvoiceService {
     </table>
     ${Number(r.arrears ?? 0) > 0
       ? `<div class="muted">Arrears (correction of an earlier invoice): ₹${fmt(r.arrears ?? 0)}${r.arrears_note ? ` — ${esc(r.arrears_note)}` : ''}</div>`
+      : ''}
+    ${Number(r.incentive ?? 0) > 0
+      ? `<div class="muted">Incentive: ₹${fmt(r.incentive ?? 0)}${r.incentive_note ? ` — ${esc(r.incentive_note)}` : ''}${Number(r.incentive_esic_employee ?? 0) > 0 ? ` (ESIC on it ₹${fmt(r.incentive_esic_employee ?? 0)})` : ''}</div>`
+      : ''}
+    ${Number(r.advance_recovery ?? 0) > 0
+      ? `<div class="muted">Advance recovered: −₹${fmt(r.advance_recovery ?? 0)}${r.advance_recovery_note ? ` — ${esc(r.advance_recovery_note)}` : ''}</div>`
       : ''}
     <div class="net">Net pay <strong>₹${fmt(r.net_salary)}</strong></div>
     ${r.bank_account ? `<div class="muted">Paid to A/c ${esc(String(r.bank_account).replace(/.(?=.{4})/g, '•'))} · IFSC ${esc(r.bank_ifsc ?? '')}</div>` : ''}

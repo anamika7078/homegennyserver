@@ -14,6 +14,7 @@ import {
   PF_WAGE_CEILING,
 } from '../../common/finance/statutory-calc.util';
 import { readSupplierSettings } from '../../common/finance/supplier-settings';
+import { applyLedger } from '../../common/finance/pay-ledger';
 import { applyPlacementTerms, dutiesFrom, effectiveRateBasis } from '../../common/finance/duty-billing.util';
 import { isoDate, monthBounds, nextDay, type Period } from '../../common/finance/period.util';
 import {
@@ -943,43 +944,10 @@ export class PayrollService {
     const [inserted] = await this.insertPayrollRecord(
       runner ?? this.dataSource, placementId, p.staff_id, month, year, preview, calc,
     );
-    const payroll = await this.applyPendingArrears(runner ?? this.dataSource, inserted);
+    // Arrears, incentives and advance recovery waiting for this staff member
+    // ride on the next row written for them. See common/finance/pay-ledger.ts.
+    const payroll = await applyLedger(runner ?? this.dataSource, inserted);
     return { payroll, clientId: p.client_id, preview, calculation: calc };
-  }
-
-  /**
-   * Arrears owed from the correction of an earlier, sent invoice (the staff
-   * member was paid too little) ride on the next payroll row written for them,
-   * at any client: added to the net, named on the slip. The client's invoice
-   * is not touched — billing was settled by the correction itself.
-   */
-  private async applyPendingArrears(
-    runner: { query: <T = any>(sql: string, params?: unknown[]) => Promise<T> },
-    row: Record<string, unknown>,
-  ) {
-    const pending = await runner.query<{ id: string; amount: string; reason: string }[]>(
-      `SELECT id, amount, reason FROM pay_adjustments
-        WHERE staff_id = $1 AND kind = 'ARREARS' AND status = 'PENDING'
-        ORDER BY created_at`,
-      [row.staff_id],
-    ).catch(() => [] as { id: string; amount: string; reason: string }[]);
-    if (!pending.length) return row;
-    const total = round2(pending.reduce((s, a) => s + Number(a.amount), 0));
-    const note = pending.map((a) => `₹${Number(a.amount).toLocaleString('en-IN')} — ${a.reason}`).join('; ');
-    const res = await runner.query(
-      `UPDATE payroll_records
-          SET arrears = $2, arrears_note = $3, net_salary = net_salary + $2
-        WHERE id = $1 RETURNING *`,
-      [row.id, total, note],
-    );
-    await runner.query(
-      `UPDATE pay_adjustments SET status = 'APPLIED', applied_payroll_id = $2, applied_at = NOW()
-        WHERE id = ANY($1::uuid[])`,
-      [pending.map((a) => a.id), row.id],
-    );
-    this.logger.log(`[ARREARS] ₹${total} added to payroll ${String(row.id)} for staff ${String(row.staff_id)}`);
-    const rows = (Array.isArray((res as unknown[])[0]) ? (res as unknown[][])[0] : res) as Record<string, unknown>[];
-    return rows[0] ?? row;
   }
 
   /**

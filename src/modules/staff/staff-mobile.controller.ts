@@ -483,6 +483,9 @@ export class StaffMobileController {
       const pf = group.reduce((s, r) => s + num(r.pfEmployee), 0);
       // Arrears from a corrected earlier invoice ride on top of the month's net.
       const arrears = group.reduce((s, r) => s + num(r.arrears), 0);
+      const incentive = group.reduce((s, r) => s + num(r.incentive), 0);
+      const incentiveEsic = group.reduce((s, r) => s + num(r.incentiveEsicEmployee), 0);
+      const recovery = group.reduce((s, r) => s + num(r.advanceRecovery), 0);
       const round2 = (n: number) => Math.round(n * 100) / 100;
 
       return {
@@ -491,13 +494,17 @@ export class StaffMobileController {
         pending_houses: heldIn(group[0].periodMonth, group[0].periodYear),
         days_worked: group.reduce((s, r) => s + Number(r.shiftDays ?? 0), 0),
         gross_salary: round2(gross),
-        esic_employee: round2(esic),
+        esic_employee: round2(esic + incentiveEsic),
         pf_employee: round2(pf),
         // ESIC + PF. Read as gross − net, this went negative once arrears
-        // were part of the net.
-        total_deductions: round2(esic + pf),
+        // were part of the net. Advance recovery is its own line below.
+        total_deductions: round2(esic + incentiveEsic + pf),
         arrears: round2(arrears),
         arrears_note: group.map((r) => r.arrearsNote).filter(Boolean).join('; ') || null,
+        incentive: round2(incentive),
+        incentive_note: group.map((r) => r.incentiveNote).filter(Boolean).join('; ') || null,
+        advance_recovery: round2(recovery),
+        advance_recovery_note: group.map((r) => r.advanceRecoveryNote).filter(Boolean).join('; ') || null,
         net_salary: round2(net),
         // PENDING until Finance approves it. Saying so stops "why is my money
         // not here yet" being a mystery.

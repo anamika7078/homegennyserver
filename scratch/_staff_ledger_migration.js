@@ -54,6 +54,13 @@ const STEPS = [
   { label: 'payroll_records.incentive_note', sql: `ALTER TABLE payroll_records ADD COLUMN IF NOT EXISTS incentive_note TEXT` },
   { label: 'payroll_records.advance_recovery', sql: `ALTER TABLE payroll_records ADD COLUMN IF NOT EXISTS advance_recovery NUMERIC(12,2) NOT NULL DEFAULT 0` },
   { label: 'payroll_records.advance_recovery_note', sql: `ALTER TABLE payroll_records ADD COLUMN IF NOT EXISTS advance_recovery_note TEXT` },
+  // Kept apart from gross_salary and esic_*: those two feed the client's bill
+  // and the month-to-date ESIC true-up, and a management incentive must touch neither.
+  { label: 'payroll_records.incentive_client', sql: `ALTER TABLE payroll_records ADD COLUMN IF NOT EXISTS incentive_client NUMERIC(12,2) NOT NULL DEFAULT 0` },
+  { label: 'payroll_records.incentive_esic_employee', sql: `ALTER TABLE payroll_records ADD COLUMN IF NOT EXISTS incentive_esic_employee NUMERIC(12,2) NOT NULL DEFAULT 0` },
+  { label: 'payroll_records.incentive_esic_employer', sql: `ALTER TABLE payroll_records ADD COLUMN IF NOT EXISTS incentive_esic_employer NUMERIC(12,2) NOT NULL DEFAULT 0` },
+  // Earned wages paid early are recovered whole: the legal cap on deductions is about loans.
+  { label: 'pay_adjustments.cap_exempt', sql: `ALTER TABLE pay_adjustments ADD COLUMN IF NOT EXISTS cap_exempt BOOLEAN NOT NULL DEFAULT false` },
 ];
 
 (async () => {

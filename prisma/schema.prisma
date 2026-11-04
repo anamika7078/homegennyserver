@@ -667,10 +667,15 @@ model PayrollRecord {
   /// period's net (net_salary includes it) and shown on the slip as its own line.
   arrears           Decimal   @default(0) @db.Decimal(12, 2)
   arrearsNote       String?   @map("arrears_note")
-  /// A management or client incentive from the pay ledger, part of this row's
-  /// gross, shown on the slip as its own line.
+  /// An incentive from the pay ledger: added to net_salary, shown on the slip as
+  /// its own line. Deliberately not in gross_salary or esic_*: those feed the
+  /// client's bill and the month-to-date ESIC true-up. incentive_client is the
+  /// part the client pays for.
   incentive         Decimal   @default(0) @db.Decimal(12, 2)
   incentiveNote     String?   @map("incentive_note")
+  incentiveClient   Decimal   @default(0) @map("incentive_client") @db.Decimal(12, 2)
+  incentiveEsicEmployee Decimal @default(0) @map("incentive_esic_employee") @db.Decimal(12, 2)
+  incentiveEsicEmployer Decimal @default(0) @map("incentive_esic_employer") @db.Decimal(12, 2)
   /// An advance recovered from this row's net, shown on the slip as its own line.
   advanceRecovery     Decimal @default(0) @map("advance_recovery") @db.Decimal(12, 2)
   advanceRecoveryNote String? @map("advance_recovery_note")
@@ -714,6 +719,8 @@ model PayAdjustment {
   closedBy         String?   @map("closed_by") @db.Uuid
   closedAt         DateTime? @map("closed_at") @db.Timestamptz(6)
   closeReason      String?   @map("close_reason")
+  /// ADVANCE and its recoveries: earned wages paid early, recovered whole, outside the deduction cap.
+  capExempt        Boolean   @default(false) @map("cap_exempt")
 
   @@index([staffId, status], map: "idx_pay_adjustments_staff")
   @@index([parentId], map: "idx_pay_adjustments_parent")

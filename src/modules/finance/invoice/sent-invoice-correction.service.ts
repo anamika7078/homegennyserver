@@ -87,7 +87,8 @@ export class SentInvoiceCorrectionService {
     const rows = await this.dataSource.query(
       `SELECT pr.id, pr.placement_id, pr.staff_id, sa.full_name AS staff_name, pr.period_month, pr.period_year,
               pr.period_from::text AS period_from, pr.period_to::text AS period_to,
-              pr.gross_salary, pr.esic_employer, pr.pf_employer, pr.management_fee, pr.net_salary, pr.arrears
+              pr.gross_salary, pr.esic_employer, pr.pf_employer, pr.management_fee, pr.net_salary, pr.arrears,
+              pr.incentive, pr.incentive_esic_employee, pr.advance_recovery
          FROM payroll_records pr JOIN staff_applicants sa ON sa.id = pr.staff_id
         WHERE pr.client_invoice_id = $1
         ORDER BY sa.full_name, pr.period_from`,
@@ -96,6 +97,7 @@ export class SentInvoiceCorrectionService {
       id: string; placement_id: string; staff_id: string; staff_name: string; period_month: number; period_year: number;
       period_from: string; period_to: string; gross_salary: string; esic_employer: string; pf_employer: string;
       management_fee: string | null; net_salary: string; arrears: string | null;
+      incentive: string | null; incentive_esic_employee: string | null; advance_recovery: string | null;
     }[];
     if (!rows.length) throw new BadRequestException(`${inv.invoice_number} bills no payroll — there is nothing to recompute.`);
 
@@ -119,9 +121,13 @@ export class SentInvoiceCorrectionService {
       const n = (v: unknown) => Number(v ?? 0);
       const billedBefore = round2(n(r.gross_salary) + n(r.esic_employer) + n(r.pf_employer) + n(r.management_fee) + (priorOf.get(r.id)?.c ?? 0));
       // What the staff member actually received for these days: the row's net
-      // (less any arrears for other periods riding on it) plus arrears already
-      // owed to them by earlier corrections of this row.
-      const paidBefore = round2(n(r.net_salary) - n(r.arrears) + (priorOf.get(r.id)?.arrears ?? 0));
+      // (without the arrears, incentive and advance recovery riding on it, which
+      // are not pay for these days) plus arrears already owed to them by earlier
+      // corrections of this row.
+      const paidBefore = round2(
+        n(r.net_salary) - n(r.arrears) - n(r.incentive) + n(r.incentive_esic_employee) + n(r.advance_recovery)
+        + (priorOf.get(r.id)?.arrears ?? 0),
+      );
       const alreadyAbsorbed = priorOf.get(r.id)?.absorbed ?? 0;
       let billedAfter = 0;
       let paidAfter = 0;
@@ -387,7 +393,7 @@ export class SentInvoiceCorrectionService {
          FROM pay_adjustments a
          JOIN staff_applicants sa ON sa.id = a.staff_id
          LEFT JOIN payroll_records pr ON pr.id = a.applied_payroll_id
-        WHERE ($1::text IS NULL OR a.status = $1)
+        WHERE a.kind IN ('ARREARS','ABSORBED') AND ($1::text IS NULL OR a.status = $1)
         ORDER BY a.created_at DESC`,
       [status ?? null],
     );

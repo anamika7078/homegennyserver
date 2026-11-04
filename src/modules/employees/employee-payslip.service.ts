@@ -25,6 +25,10 @@ export interface UnifiedPayslip {
   deductionBreakdown: Record<string, number>;
   /** Arrears from a corrected earlier invoice, paid with this month (included in netSalary). */
   arrears?: number;
+  /** Incentive less the ESIC on it, and advance recovered: both already in netSalary. */
+  incentive?: number;
+  incentiveEsic?: number;
+  advanceRecovery?: number;
   status: string;
   payslipNumber: string | null;
   storedPdfUrl: string | null;
@@ -110,6 +114,7 @@ export class EmployeePayslipService {
       grossSalary: unknown; netSalary: unknown; esicEmployee: unknown; pfEmployee: unknown;
       disbursedAt: Date | null; createdAt: Date | null; placementId: string | null;
       placementType?: string | null; hoursWorked?: unknown; arrears?: unknown;
+      incentive?: unknown; incentiveEsicEmployee?: unknown; advanceRecovery?: unknown;
     }[],
   ): Promise<UnifiedPayslip[]> {
     if (!rows.length) return [];
@@ -159,6 +164,9 @@ export class EmployeePayslipService {
         deductionBreakdown: { esic: round2(esic), pf: round2(pf) },
         // Arrears from a corrected earlier invoice — part of the net, shown as its own line.
         arrears: round2(group.reduce((s, r) => s + num(r.arrears), 0)),
+        incentive: round2(group.reduce((s, r) => s + num(r.incentive), 0)),
+        incentiveEsic: round2(group.reduce((s, r) => s + num(r.incentiveEsicEmployee), 0)),
+        advanceRecovery: round2(group.reduce((s, r) => s + num(r.advanceRecovery), 0)),
         // payroll_records carries no status column — disbursement is the only
         // state it records, so derive rather than invent one. Not paid until
         // every client's share is.
@@ -607,12 +615,25 @@ export class EmployeePayslipService {
         doc.text(inr(arrears), left + width * 0.6, y, { width: width * 0.4, align: 'right' });
         doc.y = y + 14;
       }
+      // The same for an incentive and an advance recovered: not this month's wages.
+      const incentive = slip.incentive ?? 0;
+      const incentiveEsic = slip.incentiveEsic ?? 0;
+      const advanceRecovery = slip.advanceRecovery ?? 0;
+      const extraLine = (label: string, amount: string) => {
+        y = doc.y;
+        doc.font('Helvetica').fontSize(8).fillColor('#000').text(label, left, y, { width: width * 0.6 });
+        doc.text(amount, left + width * 0.6, y, { width: width * 0.4, align: 'right' });
+        doc.y = y + 14;
+      };
+      if (incentive > 0) extraLine('INCENTIVE', inr(incentive));
+      if (incentiveEsic > 0) extraLine('ESIC ON INCENTIVE', `- ${inr(incentiveEsic)}`);
+      if (advanceRecovery > 0) extraLine('ADVANCE RECOVERED', `- ${inr(advanceRecovery)}`);
 
       // ── net, and somewhere to sign ───────────────────────────────────────
       y = doc.y;
       doc.font('Helvetica-Bold').fontSize(9).fillColor('#000')
         .text('NET SALARY PAYABLE', left, y, { width: width * 0.6 });
-      doc.fontSize(11).text(inr(round2(reg.netPayable + arrears)), left + width * 0.6, y - 2,
+      doc.fontSize(11).text(inr(round2(reg.netPayable + arrears + incentive - incentiveEsic - advanceRecovery)), left + width * 0.6, y - 2,
         { width: width * 0.4, align: 'right' });
       doc.y = y + 18;
       rule(1.2);

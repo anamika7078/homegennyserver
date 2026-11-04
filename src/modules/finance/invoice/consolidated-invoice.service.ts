@@ -19,6 +19,10 @@ interface PayrollLine {
   gross_salary: string;
   esic_employer: string;
   pf_employer: string;
+  /** Incentive on this row, the part the client funds, and the employer ESIC on the whole. */
+  incentive: string | null;
+  incentive_client: string | null;
+  incentive_esic_employer: string | null;
   /** The placement's monthly fee — null for an hourly placement. */
   management_fee: string;
   /** What payroll actually charged this client. Preferred over the above. */
@@ -95,6 +99,7 @@ export class ConsolidatedInvoiceService {
               sa.full_name AS staff_name, sa.staff_code,
               -- shift_days is the count of days actually billed, despite the name.
               pr.gross_salary, pr.esic_employer, pr.pf_employer, pr.shift_days,
+              pr.incentive, pr.incentive_client, pr.incentive_esic_employer,
               -- What this client was actually charged, as payroll computed it.
               -- Deriving it from the placement's monthly figure instead billed
               -- an hourly placement nothing at all, since an hourly placement
@@ -155,6 +160,16 @@ export class ConsolidatedInvoiceService {
       if (esic !== 0) items.push({ ...base, description: `${l.staff_name} — Employer ESIC`, amount: esic, is_taxable: true, sort_order: order++ });
       if (pf !== 0) items.push({ ...base, description: `${l.staff_name} — Employer PF`, amount: pf, is_taxable: true, sort_order: order++ });
       items.push({ ...base, description: `${l.staff_name} — Management Fee`, amount: fee, is_taxable: true, sort_order: order++ });
+
+      // A client-funded incentive, with the employer ESIC on it. One the
+      // management funds is our cost and never reaches this bill.
+      const incentiveClient = parseFloat(l.incentive_client ?? '0');
+      if (incentiveClient > 0) {
+        const share = incentiveClient / parseFloat(l.incentive ?? String(incentiveClient));
+        const charge = round2(incentiveClient + parseFloat(l.incentive_esic_employer ?? '0') * share);
+        salaryTotal += charge;
+        items.push({ ...base, description: `${l.staff_name} — Incentive`, amount: charge, is_taxable: true, sort_order: order++ });
+      }
     }
 
     // The whole consideration is taxable — wages, employer ESIC and PF, and
