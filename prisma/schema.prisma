@@ -667,9 +667,95 @@ model PayrollRecord {
   /// period's net (net_salary includes it) and shown on the slip as its own line.
   arrears           Decimal   @default(0) @db.Decimal(12, 2)
   arrearsNote       String?   @map("arrears_note")
+  /// A management or client incentive from the pay ledger, part of this row's
+  /// gross, shown on the slip as its own line.
+  incentive         Decimal   @default(0) @db.Decimal(12, 2)
+  incentiveNote     String?   @map("incentive_note")
+  /// An advance recovered from this row's net, shown on the slip as its own line.
+  advanceRecovery     Decimal @default(0) @map("advance_recovery") @db.Decimal(12, 2)
+  advanceRecoveryNote String? @map("advance_recovery_note")
   placement         Placement @relation(fields: [placementId], references: [id])
 
   @@map("payroll_records")
+}
+
+/// The field-staff pay ledger: every rupee outside the base salary. kind ARREARS,
+/// ABSORBED, INCENTIVE, ADVANCE or ADVANCE_RECOVERY. Slip, payout, exit settlement
+/// and P&L all read this. scratch/_invoice_correction_migration.js,
+/// scratch/_staff_ledger_migration.js. CHECK constraints live in the migrations.
+model PayAdjustment {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  staffId          String    @map("staff_id") @db.Uuid
+  placementId      String?   @map("placement_id") @db.Uuid
+  amount           Decimal   @db.Decimal(12, 2)
+  kind             String    @db.VarChar(20)
+  status           String    @db.VarChar(20)
+  reason           String
+  correctionId     String?   @map("correction_id") @db.Uuid
+  sourcePayrollId  String?   @map("source_payroll_id") @db.Uuid
+  appliedPayrollId String?   @map("applied_payroll_id") @db.Uuid
+  appliedAt        DateTime? @map("applied_at") @db.Timestamptz(6)
+  createdBy        String?   @map("created_by") @db.Uuid
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  /// INCENTIVE: MANAGEMENT (our cost, not billed) or CLIENT (billed as its own line).
+  fundedBy         String?   @map("funded_by") @db.VarChar(20)
+  /// The payroll month this should ride on; nothing earlier picks it up.
+  targetMonth      Int?      @map("target_month")
+  targetYear       Int?      @map("target_year")
+  approvedBy       String?   @map("approved_by") @db.Uuid
+  approvedAt       DateTime? @map("approved_at") @db.Timestamptz(6)
+  paidBy           String?   @map("paid_by") @db.Uuid
+  paidAt           DateTime? @map("paid_at") @db.Timestamptz(6)
+  payoutMode       String?   @map("payout_mode") @db.VarChar(20)
+  payoutRef        String?   @map("payout_ref") @db.VarChar(100)
+  instalments      Int?
+  /// ADVANCE_RECOVERY: the advance this recovers.
+  parentId         String?   @map("parent_id") @db.Uuid
+  closedBy         String?   @map("closed_by") @db.Uuid
+  closedAt         DateTime? @map("closed_at") @db.Timestamptz(6)
+  closeReason      String?   @map("close_reason")
+
+  @@index([staffId, status], map: "idx_pay_adjustments_staff")
+  @@index([parentId], map: "idx_pay_adjustments_parent")
+  @@index([kind, status], map: "idx_pay_adjustments_kind")
+  @@map("pay_adjustments")
+}
+
+/// A correction of a sent invoice: the deltas, and the credit note or
+/// supplementary invoice that settled them. scratch/_invoice_correction_migration.js
+model InvoiceCorrection {
+  id                     String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  invoiceId              String                  @map("invoice_id") @db.Uuid
+  reason                 String
+  clientDelta            Decimal                 @map("client_delta") @db.Decimal(12, 2)
+  gstDelta               Decimal                 @default(0) @map("gst_delta") @db.Decimal(12, 2)
+  staffDelta             Decimal                 @default(0) @map("staff_delta") @db.Decimal(12, 2)
+  creditNoteId           String?                 @map("credit_note_id") @db.Uuid
+  supplementaryInvoiceId String?                 @map("supplementary_invoice_id") @db.Uuid
+  createdBy              String?                 @map("created_by") @db.Uuid
+  createdAt              DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
+  lines                  InvoiceCorrectionLine[]
+
+  @@index([invoiceId], map: "idx_invoice_corrections_invoice")
+  @@map("invoice_corrections")
+}
+
+model InvoiceCorrectionLine {
+  id           String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  correctionId String            @map("correction_id") @db.Uuid
+  payrollId    String            @map("payroll_id") @db.Uuid
+  placementId  String            @map("placement_id") @db.Uuid
+  staffId      String            @map("staff_id") @db.Uuid
+  billedBefore Decimal           @map("billed_before") @db.Decimal(12, 2)
+  billedAfter  Decimal           @map("billed_after") @db.Decimal(12, 2)
+  paidBefore   Decimal           @map("paid_before") @db.Decimal(12, 2)
+  paidAfter    Decimal           @map("paid_after") @db.Decimal(12, 2)
+  clientDelta  Decimal           @map("client_delta") @db.Decimal(12, 2)
+  staffDelta   Decimal           @map("staff_delta") @db.Decimal(12, 2)
+  correction   InvoiceCorrection @relation(fields: [correctionId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([payrollId], map: "idx_correction_lines_payroll")
+  @@map("invoice_correction_lines")
 }
 
 /// A Form XVI muster roll as the client signed it — in the app (SIGNED_DIGITAL) or on

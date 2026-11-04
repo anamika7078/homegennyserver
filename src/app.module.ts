@@ -57,6 +57,7 @@ import { HealthModule } from './modules/health/health.module';
 import { RmModule } from './modules/rm/rm.module';
 import { AttendanceApprovalModule } from './modules/attendance-approval/attendance-approval.module';
 import { MusterRollModule } from './modules/muster-roll/muster-roll.module';
+import { PayLedgerModule } from './modules/pay-ledger/pay-ledger.module';
 import { TrainingModule } from './modules/training/training.module';
 import { FinanceModule } from './modules/finance/finance.module';
 // ClientMobileController is registered here, not in a module of its own, so the
@@ -182,6 +183,7 @@ function parseRedisUrl(url: string): { host: string; port: number; password?: st
     AttendanceApprovalModule,
     // Form XVI muster roll: built from attendance, signed by the client.
     MusterRollModule,
+    PayLedgerModule,
     TrainingModule,
     FinanceModule,
     InvoiceModule,
