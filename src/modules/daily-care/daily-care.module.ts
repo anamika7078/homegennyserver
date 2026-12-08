@@ -12,6 +12,7 @@ import { CheckinsService } from './checkins.service';
 import { CareSettingsService } from './care-settings.service';
 import { CareEventsService } from './care-events.service';
 import { ProofService } from './proof.service';
+import { ReviewService } from './review.service';
 import {
   AdminCareSettingsController,
   CareFilesController,
@@ -27,7 +28,7 @@ import {
 @Module({
   imports: [RightToRefuseModule, PushModule],
   controllers: [AdminCareSettingsController, PlacementCareController, CareFilesController, ClientCareController, StaffCareController, RmCareController, DishesController, RmCheckinsController],
-  providers: [CareAccessService, CareFilesService, CarePlanService, CookService, InstructionsService, ClientUpdatesService, MenuCatalogService, CheckinsService, CareSettingsService, CareEventsService, ProofService],
+  providers: [CareAccessService, CareFilesService, CarePlanService, CookService, InstructionsService, ClientUpdatesService, MenuCatalogService, CheckinsService, CareSettingsService, CareEventsService, ProofService, ReviewService],
   exports: [CareAccessService, CookService, CarePlanService, CareSettingsService, CareEventsService, ProofService],
 })
 export class DailyCareModule {}

@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { DocumentsModule } from '../documents/documents.module';
+import { DailyCareModule } from '../daily-care/daily-care.module';
 import { TrackingService } from './tracking.service';
 
 /**
@@ -7,7 +8,7 @@ import { TrackingService } from './tracking.service';
  * in their home. Used by the staff app controller and the client app controller.
  */
 @Module({
-  imports: [DocumentsModule],
+  imports: [DocumentsModule, DailyCareModule],
   providers: [TrackingService],
   exports: [TrackingService],
 })

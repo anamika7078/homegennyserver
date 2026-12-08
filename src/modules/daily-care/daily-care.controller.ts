@@ -17,6 +17,7 @@ import { MenuCatalogService } from './menu-catalog.service';
 import { CheckinsService } from './checkins.service';
 import { CareSettingsService } from './care-settings.service';
 import { ProofService } from './proof.service';
+import { ReviewService } from './review.service';
 
 type Req = { user: AuthUser };
 const ALL = [UserRole.CLIENT, UserRole.STAFF, UserRole.RM, UserRole.BM, UserRole.ADMIN];
@@ -409,7 +410,42 @@ export class RmCareController {
     private readonly instructions: InstructionsService,
     private readonly care: CarePlanService,
     private readonly cook: CookService,
+    private readonly review: ReviewService,
   ) {}
+
+  @Get('review')
+  @ApiOperation({ summary: 'Proof review queue in your scope: flagged, missed and skipped tasks with their photos and flags. Default status PENDING, last 7 days.' })
+  @ApiQuery({ name: 'status', required: false, enum: ['PENDING', 'APPROVED', 'ESCALATED', 'EXCEPTION', 'ALL'] })
+  @ApiQuery({ name: 'type', required: false, enum: ['MEDICATION', 'MEAL', 'BATH', 'ACTIVITY', 'VITAL', 'PATIENT_CHECKIN', 'NIGHT_CHECK'] })
+  @ApiQuery({ name: 'from', required: false })
+  @ApiQuery({ name: 'to', required: false })
+  reviewQueue(@Req() req: Req, @Query() q: { status?: string; type?: string; from?: string; to?: string }) {
+    return this.review.queue(req.user, q);
+  }
+
+  @Post('tasks/:id/review')
+  @ApiOperation({ summary: '{ action: APPROVE | ESCALATE | EXCEPTION, note } — note required for ESCALATE (→ escalation + BM notified) and EXCEPTION (task leaves the score).' })
+  reviewTask(@Req() req: Req, @Param('id') id: string, @Body() body: Record<string, unknown>) {
+    return this.review.review(req.user, id, body);
+  }
+
+  @Get('placements/:pid/proof-overrides')
+  @ApiOperation({ summary: "This placement's proof overrides and the resulting rules" })
+  overrides(@Req() req: Req, @Param('pid') pid: string) {
+    return this.review.overrides(req.user, pid);
+  }
+
+  @Post('placements/:pid/proof-overrides')
+  @ApiOperation({ summary: '{ task_type, extra_photos: 1–3, note } — ask for more photos of one task type here. Replaces the active one for that type.' })
+  addOverride(@Req() req: Req, @Param('pid') pid: string, @Body() body: Record<string, unknown>) {
+    return this.review.addOverride(req.user, pid, body);
+  }
+
+  @Delete('placements/:pid/proof-overrides/:id')
+  @ApiOperation({ summary: 'Switch an override off (kept for the record)' })
+  removeOverride(@Req() req: Req, @Param('pid') pid: string, @Param('id') id: string) {
+    return this.review.removeOverride(req.user, pid, id);
+  }
 
   @Put('clients/:id/food-profile')
   @ApiOperation({ summary: "RM/BM/Admin write a household's food profile (D1). Same body as PUT /client/food-profile plus texture, intolerances[], food_med_interactions[], restricted[], medical_diet_notes, no_known_allergies. The staff must acknowledge it again; the family is told." })

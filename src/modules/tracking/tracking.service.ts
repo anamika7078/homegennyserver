@@ -6,6 +6,7 @@ import { DocumentsService } from '../documents/documents.service';
 import { AuthUser } from '../../common/guards/branch-scope.util';
 import { addDays, dbDate, istNow, parseDate } from '../daily-care/care-access.service';
 import { FAR_METERS, metersBetween } from '../daily-care/checkins.service';
+import { CarePlanService } from '../daily-care/care-plan.service';
 
 /**
  * Check-in / check-out, location during the shift, and what the client sees of
@@ -110,6 +111,7 @@ export class TrackingService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly documents: DocumentsService,
+    private readonly care: CarePlanService,
   ) {}
 
   // ── helpers ───────────────────────────────────────────────────────────────
@@ -459,10 +461,16 @@ export class TrackingService {
       }
     }
 
+    // A caretaker's check-in opens today's patient check-in photo task (C4).
+    const patientTask = already ? null : await this.care.onCheckIn(placement.id).catch((e) => {
+      this.logger.warn(`patient check-in task: ${e.message}`);
+      return null;
+    });
     const client = (await this.clientsById([placement.clientId])).get(placement.clientId);
     return {
       success: true,
       attendanceId: shift.id,
+      patient_checkin_task_id: patientTask,
       status: 'CHECKED_IN',
       already_checked_in: already,
       placement_id: placement.id,

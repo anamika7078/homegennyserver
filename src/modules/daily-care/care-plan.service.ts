@@ -22,7 +22,7 @@ import {
 import { CareFilesService } from './care-files.service';
 import { CareEventsService } from './care-events.service';
 import { CareSettingsService, Window } from './care-settings.service';
-import { computeWindow, istInstant, mergeFlags, missingProof, proofTypeOf, tagWords, windowOf } from './proof-rules';
+import { NIGHT_SLOTS, Rule, computeWindow, coversNight, istInstant, mergeFlags, missingProof, proofTypeOf, tagWords, windowOf, withOverrides } from './proof-rules';
 import { MEALS, foodChart } from './cook.service';
 import { PushService } from '../push/push.service';
 
@@ -243,6 +243,16 @@ export class CarePlanService {
       ...(s(p.emergency_contact_phone) ? { emergency_contact_phone: s(p.emergency_contact_phone) } : {}),
     };
 
+    // Night checks (D9): true / false, or null = automatic from the shift. Not sent → as before.
+    const prevNight = ((previous?.metadata ?? {}) as Record<string, unknown>).night_checks;
+    let nightChecks: boolean | null = typeof prevNight === 'boolean' ? prevNight : null;
+    if (Object.prototype.hasOwnProperty.call(body, 'night_checks')) {
+      const v = body.night_checks;
+      nightChecks = v === null || v === '' || String(v).toUpperCase() === 'AUTO' ? null : v === true || v === 'true' ? true : v === false || v === 'false' ? false : (() => {
+        throw new BadRequestException('night_checks must be true, false or "AUTO".');
+      })();
+    }
+
     if (!medications.length && !vitals.length && !activities.length && !s(body.diet_notes) && !s(body.dos) && !s(body.donts)) {
       throw new BadRequestException('A care plan needs at least one medicine, vital, activity, or a note.');
     }
@@ -254,6 +264,7 @@ export class CarePlanService {
       dietNotes: s(body.diet_notes) || null,
       dos: s(body.dos) || null,
       donts: s(body.donts) || null,
+      nightChecks,
     };
   }
 
@@ -280,6 +291,11 @@ export class CarePlanService {
     if ((prev.dos ?? '') !== (next.dos ?? '')) out.push({ type: 'DOS_CHANGED', text: `Do: ${next.dos ?? '(removed)'}` });
     if ((prev.donts ?? '') !== (next.donts ?? '')) out.push({ type: 'DONTS_CHANGED', text: `Don't: ${next.donts ?? '(removed)'}` });
     if (stableJson(prev.patient) !== stableJson(next.patient)) out.push({ type: 'PATIENT_CHANGED', text: 'Patient details updated' });
+    const prevNight = ((prev.metadata ?? {}) as Record<string, unknown>).night_checks;
+    const nightWord = (v: unknown) => (v === true ? 'on' : v === false ? 'off' : 'automatic');
+    if ((typeof prevNight === 'boolean' ? prevNight : null) !== next.nightChecks) {
+      out.push({ type: 'NIGHT_CHECKS_CHANGED', text: `Night checks: ${nightWord(prevNight)} → ${nightWord(next.nightChecks)}` });
+    }
     return out;
   }
 
@@ -334,6 +350,8 @@ export class CarePlanService {
       changes: p.changes,
       created_at: p.createdAt,
       created_by_role: p.createdByRole,
+      // true / false set on the plan, null = automatic from the shift (24-hour or overnight → on).
+      night_checks: typeof ((p.metadata ?? {}) as Record<string, unknown>).night_checks === 'boolean' ? ((p.metadata as Record<string, unknown>).night_checks as boolean) : null,
     };
   }
 
@@ -404,7 +422,10 @@ export class CarePlanService {
           changes: changes as unknown as Prisma.InputJsonValue,
           createdBy: actorId,
           createdByRole: actorRole,
-          metadata: { medical_change: changes.some((c) => c.medical) } as Prisma.InputJsonValue,
+          metadata: {
+            medical_change: changes.some((c) => c.medical),
+            ...(parsed.nightChecks !== null ? { night_checks: parsed.nightChecks } : {}),
+          } as Prisma.InputJsonValue,
         },
       });
     });
@@ -502,6 +523,15 @@ export class CarePlanService {
         );
       }
     }
+    // Night checks (D9): on a 24-hour or overnight duty unless the plan says otherwise.
+    const nightSetting = ((plan.metadata ?? {}) as Record<string, unknown>).night_checks;
+    let night = nightSetting === true;
+    if (typeof nightSetting !== 'boolean') {
+      const pl = await this.prisma.placement.findUnique({ where: { id: plan.placementId }, select: { shiftHours: true, shiftStart: true, rateBasis: true } });
+      night = !!pl && coversNight(pl);
+    }
+    if (night) for (const t of NIGHT_SLOTS) push({ sourceType: 'NIGHT_CHECK', sourceId: 'NIGHT', scheduledTime: t, title: 'Night check' }, 'NIGHT_CHECK');
+
     // Meals: one task per meal time the household set, named with the cook's dishes when there is a menu.
     const profile = await this.prisma.foodProfile.findUnique({ where: { clientId: plan.clientId }, select: { mealTimes: true } });
     const times = (profile?.mealTimes ?? {}) as Record<string, string>;
@@ -521,7 +551,10 @@ export class CarePlanService {
 
   /** Creates the plan's tasks for `date` if they don't exist yet. Idempotent. */
   private async ensureTasks(plan: CarePlan, date: string) {
-    const rows = await this.rowsFor(plan, date);
+    // Meals and night checks whose window already closed are not created: a
+    // plan written at noon (or the deploy) must not raise missed alerts for 02:00.
+    const now = Date.now();
+    const rows = (await this.rowsFor(plan, date)).filter((r) => !['MEAL', 'NIGHT_CHECK'].includes(r.sourceType) || r.windowEnd.getTime() > now);
     if (!rows.length) return;
     const made = await this.prisma.careTask.createManyAndReturn({ data: rows, skipDuplicates: true, select: { id: true, sourceType: true, scheduledTime: true } });
     await this.events.logMany(made.map((t) => ({
@@ -627,6 +660,36 @@ export class CarePlanService {
     };
   }
 
+  /** The proof rules for one placement: the Admin settings plus the RM's overrides. */
+  async rulesFor(placementId: string): Promise<Record<string, Rule>> {
+    const [rules, overrides] = await Promise.all([
+      this.settings.get('proof_rules'),
+      this.prisma.careProofOverride.findMany({ where: { placementId, active: true }, select: { taskType: true, extraPhotos: true } }),
+    ]);
+    return withOverrides(rules as unknown as Record<string, Rule>, overrides);
+  }
+
+  /**
+   * The caretaker checked in: today's "patient check-in" photo task, due now
+   * (window 0/+30). Once a day per placement; never blocks the check-in.
+   */
+  async onCheckIn(placementId: string) {
+    const plan = await this.prisma.carePlan.findFirst({ where: { placementId, status: 'ACTIVE' } });
+    if (!plan) return null;
+    const now = istNow();
+    const exists = await this.prisma.careTask.findFirst({ where: { placementId, taskDate: dbDate(now.date), sourceType: 'PATIENT_CHECKIN' }, select: { id: true } });
+    if (exists) return exists.id;
+    const w = computeWindow('PATIENT_CHECKIN', now.date, now.hhmm, (await this.settings.get('windows')) as Record<string, Window>);
+    const t = await this.prisma.careTask.create({
+      data: {
+        placementId, planId: plan.id, taskDate: dbDate(now.date), sourceType: 'PATIENT_CHECKIN', sourceId: 'CHECKIN',
+        title: 'Patient check-in photo', scheduledTime: now.hhmm, windowStart: w.start, windowEnd: w.end,
+      },
+    });
+    await this.events.log({ taskId: t.id, placementId, event: 'CREATED', actorRole: 'SYSTEM', payload: { source_type: 'PATIENT_CHECKIN', time: now.hhmm, reason: 'CHECK_IN' } });
+    return t.id;
+  }
+
   /** What the app must collect for this task, and what it already has. */
   private proofDto(t: CareTask, plan: CarePlan | null | undefined, rules: Record<string, { photos: string[]; video_instead?: boolean }>, files: { kind: string; tag: string | null }[]) {
     const type = proofTypeOf(t, plan);
@@ -664,7 +727,7 @@ export class CarePlanService {
       const p = id === plan?.id ? plan : await this.prisma.carePlan.findUnique({ where: { id } });
       if (p) plans.set(id, p);
     }
-    const rules = (await this.settings.get('proof_rules')) as unknown as Record<string, { photos: string[]; video_instead?: boolean }>;
+    const rules = await this.rulesFor(placementId);
     const proofFiles = tasks.length
       ? await this.prisma.careFile.findMany({ where: { taskId: { in: tasks.map((t) => t.id) } }, select: { taskId: true, kind: true, tag: true } })
       : [];
@@ -777,7 +840,8 @@ export class CarePlanService {
 
     // Proof (§3.2): the task's own tagged uploads against its rule.
     const proofFiles = await this.prisma.careFile.findMany({ where: { taskId: task.id }, select: { kind: true, tag: true } });
-    const rule = (cfg.proof_rules as unknown as Record<string, { photos: string[]; video_instead?: boolean }>)[proofTypeOf(task, plan)];
+    const rules = await this.rulesFor(ctx.placement.id);
+    const rule = rules[proofTypeOf(task, plan)];
     const missing = consumption === 'NOT_CONSUMED' ? [] : missingProof(rule, proofFiles);
     if (missing.length && cfg.proof_required) {
       throw new BadRequestException(`Proof missing: ${missing.map((t) => `${tagWords(t)} photo`).join(', ')}${rule?.video_instead ? ' (or one video)' : ''}. Upload it with this task, then mark done.`);
@@ -878,7 +942,7 @@ export class CarePlanService {
         { placement_id: ctx.placement.id, task_id: task.id, reason: notConsumedReason },
       );
     }
-    return this.taskDto(updated, plan, { rules: cfg.proof_rules as unknown as Record<string, { photos: string[]; video_instead?: boolean }>, files: proofFiles });
+    return this.taskDto(updated, plan, { rules, files: proofFiles });
   }
 
   /** A meal the patient did not eat: reason required (NAUSEA, REFUSED, FASTING, OTHER + notes); a photo is optional. */
@@ -896,7 +960,8 @@ export class CarePlanService {
     if (!reason) throw new BadRequestException('Say why it was skipped — the family sees this.');
     const updated = await this.prisma.careTask.update({
       where: { id: task.id },
-      data: { status: 'SKIPPED', skipReason: reason, updatedAt: new Date() },
+      // D6: every skip goes to the RM, who decides Exception (off the score) or not.
+      data: { status: 'SKIPPED', skipReason: reason, ...(task.reviewStatus === 'NONE' || !task.reviewStatus ? { reviewStatus: 'PENDING' } : {}), updatedAt: new Date() },
     });
     await this.events.log({
       taskId: task.id, placementId: ctx.placement.id, event: 'SKIPPED', actorId: user.id, actorRole: 'STAFF',

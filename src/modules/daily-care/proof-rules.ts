@@ -97,3 +97,31 @@ export function missingProof(rule: { photos: string[]; video_instead?: boolean }
 
 /** "MEAL_AFTER" → "meal after" for messages. */
 export const tagWords = (t: string) => t.replace(/_/g, ' ').toLowerCase();
+
+export type Rule = { photos: string[]; video_instead?: boolean; alert_client?: boolean };
+
+/**
+ * The rule with this placement's RM overrides: each override asks for extra
+ * photos of the rule's first tag (e.g. a second MEDICINE photo for a patient
+ * on many tablets). Overrides only add; they never lower the rule.
+ */
+export function withOverrides(rules: Record<string, Rule>, overrides: { taskType: string; extraPhotos: number }[]): Record<string, Rule> {
+  const out: Record<string, Rule> = {};
+  for (const [type, rule] of Object.entries(rules)) {
+    const extra = overrides.filter((o) => o.taskType === type).reduce((n, o) => n + o.extraPhotos, 0);
+    out[type] = extra > 0 && rule.photos.length ? { ...rule, photos: [...rule.photos, ...Array(extra).fill(rule.photos[0])] } : rule;
+  }
+  return out;
+}
+
+/** Night check slots (D9). The early ones belong to the calendar day they fall on. */
+export const NIGHT_SLOTS = ['00:00', '02:00', '04:00', '06:00', '22:00'];
+
+/** A 24-hour duty, or a shift that covers 22:00–06:00, gets night checks by default. */
+export function coversNight(p: { shiftHours: unknown; shiftStart: string | null; rateBasis?: string | null }): boolean {
+  const hours = Number(p.shiftHours ?? 0);
+  if (hours >= 24 || p.rateBasis === 'PER_DUTY') return true;
+  if (!p.shiftStart || !/^\d{2}:\d{2}$/.test(p.shiftStart)) return false;
+  const start = Number(p.shiftStart.slice(0, 2)) * 60 + Number(p.shiftStart.slice(3));
+  return start <= 22 * 60 && start + hours * 60 >= 30 * 60;
+}
