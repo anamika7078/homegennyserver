@@ -6,6 +6,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuthUser } from '../../common/guards/branch-scope.util';
 import { ACTIVE_PLACEMENT, CareAccessService, CARE_SERIES, addDays, dateStr, dbDate, istNow } from './care-access.service';
 import { CarePlanService } from './care-plan.service';
+import { ScoreService } from './score.service';
 import { CookService } from './cook.service';
 import { InstructionsService } from './instructions.service';
 
@@ -48,6 +49,7 @@ export class ClientUpdatesService {
     private readonly care: CarePlanService,
     private readonly cook: CookService,
     private readonly instructions: InstructionsService,
+    private readonly score: ScoreService,
   ) {}
 
   // ── Staff feed ────────────────────────────────────────────────────────────
@@ -251,6 +253,10 @@ export class ClientUpdatesService {
         const planRead = plan
           ? !!(await this.prisma.clientInputAck.findFirst({ where: { staffId: ctx.staff.id, inputType: 'CARE_PLAN', inputId: plan.id, version: plan.version, acknowledgedAt: { not: null } } }))
           : null;
+        const scoreToday = await this.score.compute(p.id, today);
+        const score7 = await this.score.placementScore({ id: '', role: 'ADMIN' }, p.id, addDays(today, -6), today);
+        const bar = score7.escalate_below;
+        if (score7.average !== null && score7.average < bar) flags.push(`Score ${score7.average}% this week`);
         if (!plan) flags.push('No care plan yet');
         if (missed7) flags.push(`${missed7} missed dose(s) this week`);
         if (alerts7) flags.push(`${alerts7} reading(s) out of range this week`);
@@ -263,6 +269,8 @@ export class ClientUpdatesService {
           missed_doses_7d: missed7,
           vital_alerts_7d: alerts7,
           report_today: !!report,
+          score_today: scoreToday.score,
+          score_7d: score7.average,
         };
       }
       if (isCook) {

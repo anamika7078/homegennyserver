@@ -1,5 +1,5 @@
 import {
-  Body, Controller, Delete, Get, Param, Patch, Post, Put, Query, Req, Res, UploadedFile, UseInterceptors,
+  BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Put, Query, Req, Res, UploadedFile, UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
@@ -18,6 +18,9 @@ import { CheckinsService } from './checkins.service';
 import { CareSettingsService } from './care-settings.service';
 import { ProofService } from './proof.service';
 import { ReviewService } from './review.service';
+import { ScoreService } from './score.service';
+import { istNow, parseDate } from './care-access.service';
+import { AuditReportService } from './audit-report.service';
 
 type Req = { user: AuthUser };
 const ALL = [UserRole.CLIENT, UserRole.STAFF, UserRole.RM, UserRole.BM, UserRole.ADMIN];
@@ -39,7 +42,43 @@ export class PlacementCareController {
     private readonly instructions: InstructionsService,
     private readonly updates: ClientUpdatesService,
     private readonly proof: ProofService,
+    private readonly score: ScoreService,
+    private readonly auditReport: AuditReportService,
   ) {}
+
+  @Get('score')
+  @ApiOperation({ summary: 'Completion score per day (D8: proven ÷ closed − exceptions) and the average — client and RM side' })
+  @ApiQuery({ name: 'from', required: false })
+  @ApiQuery({ name: 'to', required: false })
+  getScore(@Req() req: Req, @Param('pid') pid: string, @Query() q: { from?: string; to?: string }) {
+    return this.score.placementScore(req.user, pid, q.from, q.to);
+  }
+
+  @Get('summary')
+  @ApiOperation({ summary: "The day in numbers (done, missed, with proof, flagged, score) plus the missed and flagged tasks — the family's daily summary" })
+  @ApiQuery({ name: 'date', required: false })
+  getSummary(@Req() req: Req, @Param('pid') pid: string, @Query('date') date?: string) {
+    return this.score.summary(req.user, pid, date);
+  }
+
+  @Get('audit')
+  @ApiOperation({ summary: 'Audit trail: every task event (created, reminded, acked, done, skipped, missed, flagged, reviewed, escalated, removed, moved) with who and when. Max 31 days.' })
+  @ApiQuery({ name: 'from', required: false })
+  @ApiQuery({ name: 'to', required: false })
+  getAudit(@Req() req: Req, @Param('pid') pid: string, @Query() q: { from?: string; to?: string }) {
+    return this.score.audit(req.user, pid, q.from, q.to);
+  }
+
+  @Get('audit-report')
+  @ApiOperation({ summary: 'Weekly audit PDF: every task of the week with status, flags, a proof photo and the RM decision' })
+  @ApiQuery({ name: 'week', required: false, example: '2026-W50' })
+  async getAuditReport(@Req() req: Req, @Param('pid') pid: string, @Res() res: Response, @Query('week') week?: string) {
+    const { buffer, filename } = await this.auditReport.weekly(req.user, pid, week);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.end(buffer);
+  }
 
   @Get('gallery')
   @ApiOperation({ summary: 'Proof photos and videos by day (IST), grouped by task — client (last care.client_gallery_days), RM/BM/Admin (any date). Max 31 days.' })
@@ -292,6 +331,7 @@ export class StaffCareController {
     private readonly cook: CookService,
     private readonly instructions: InstructionsService,
     private readonly updates: ClientUpdatesService,
+    private readonly score: ScoreService,
   ) {}
 
   @Get('today')
@@ -316,6 +356,14 @@ export class StaffCareController {
   @ApiOperation({ summary: 'Tick a task. Vitals need value: BP {systolic, diastolic} or {value}. Meals: consumption FULL | PARTIAL (default FULL). Optional notes, photo_file_ids[]. Proof: the task\'s own tagged uploads are checked against its rule — 400 when care.proof_required is on and something is missing, else flagged PARTIAL_PROOF. Done after the window → LATE.' })
   done(@Req() req: Req, @Param('id') id: string, @Body() body: Record<string, unknown>) {
     return this.care.markDone(req.user, id, body);
+  }
+
+  @Get('score')
+  @ApiOperation({ summary: 'Caretaker: my completion score per household per day' })
+  @ApiQuery({ name: 'from', required: false })
+  @ApiQuery({ name: 'to', required: false })
+  myScore(@Req() req: Req, @Query() q: { from?: string; to?: string }) {
+    return this.score.staffScore(req.user, q.from, q.to);
   }
 
   @Post('tasks/:id/ack')
@@ -411,7 +459,16 @@ export class RmCareController {
     private readonly care: CarePlanService,
     private readonly cook: CookService,
     private readonly review: ReviewService,
+    private readonly score: ScoreService,
   ) {}
+
+  @Get('staff/:staffId/accountability')
+  @ApiOperation({ summary: "One staff member's score per day per household, flagged tasks and the RM's decisions. Max 31 days." })
+  @ApiQuery({ name: 'from', required: false })
+  @ApiQuery({ name: 'to', required: false })
+  accountability(@Req() req: Req, @Param('staffId') staffId: string, @Query() q: { from?: string; to?: string }) {
+    return this.score.accountability(req.user, staffId, q.from, q.to);
+  }
 
   @Get('review')
   @ApiOperation({ summary: 'Proof review queue in your scope: flagged, missed and skipped tasks with their photos and flags. Default status PENDING, last 7 days.' })
@@ -541,5 +598,24 @@ export class AdminCareSettingsController {
   @ApiBody({ schema: { type: 'object', example: { proof_required: false, missed_after_min: 30 } } })
   update(@Req() req: Req, @Body() body: Record<string, unknown>) {
     return this.settings.update(req.user, body);
+  }
+}
+
+@ApiTags('Daily Care · Admin')
+@ApiBearerAuth()
+@Roles(UserRole.ADMIN)
+@Controller({ path: 'admin/care-scores', version: '1' })
+export class AdminCareScoresController {
+  constructor(private readonly score: ScoreService) {}
+
+  @Post('run')
+  @ApiOperation({ summary: "Run a score job now: refresh (today's live scores), freeze (close and freeze `date`, default yesterday, then check 3-day streaks) or summary (send the family's daily summary for `date`, once per placement)" })
+  @ApiBody({ schema: { type: 'object', example: { job: 'freeze', date: '2026-12-08' } } })
+  run(@Body() body: { job?: string; date?: string }) {
+    const date = body?.date ? parseDate(body.date) : undefined;
+    if (body?.job === 'refresh') return this.score.refreshToday();
+    if (body?.job === 'freeze') return this.score.freezeYesterday(date);
+    if (body?.job === 'summary') return this.score.sendSummaries(date ?? istNow().date);
+    throw new BadRequestException('job must be refresh, freeze or summary.');
   }
 }

@@ -25,6 +25,18 @@
  *       proof gate for meals (flag off → PARTIAL_PROOF, on → 400, both photos
  *       → done); LATE; not-consumed needs a reason; allergy_required gates
  *       the profile save and meal done; cook placements get the chart too
+ *   C4  night checks (automatic on a 24-hour duty, off/on per plan, none on a
+ *       day shift, closed slots not created); check-in opens the patient
+ *       check-in task once a day; skip goes to review; RM proof overrides
+ *       (validation, one per type, rules and day view follow); review queue
+ *       (filters, scope, another RM cannot see or act); approve / exception /
+ *       escalate (notes, escalation + BM told, events, no double review)
+ *   C5  completion score (D8: proven / closed - exceptions; partial never
+ *       reviewed counts, partial pending does not; average over tasks);
+ *       family / staff / RM reads, scope; client summary matches the day view
+ *       and is sent once; 3 frozen days under 80 → one escalation per streak
+ *       (only with proof_required on); exception re-scores on re-freeze;
+ *       accountability (scope, 31 days); audit trail; weekly PDF; compliance
  *
  *   node scratch/_live_test_care_proof.js        (npm run test:proof)
  */
@@ -103,6 +115,8 @@ const hhmm = (minutes) => `${String(Math.floor(minutes / 60)).padStart(2, '0')}:
 const nowMin = () => ist().getUTCHours() * 60 + ist().getUTCMinutes();
 const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(300, 7), Buffer.from([0xff, 0xd9])]);
 const BIG_JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(2.1 * 1024 * 1024, 7)]);
+/** A real (decodable) 16x16 JPEG, for the audit PDF. */
+const REAL_JPEG = Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAoHBwgHBgoICAgLCgoLDhgQDg0NDh0VFhEYIx8lJCIfIiEmKzcvJik0KSEiMEExNDk7Pj4+JS5ESUM8SDc9Pjv/2wBDAQoLCw4NDhwQEBw7KCIoOzs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozs7Ozv/wAARCAAQABADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDMooorE+aP/9k=', 'base64');
 const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from('ftypmp42'), Buffer.alloc(500, 1)]);
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
 
@@ -210,10 +224,11 @@ async function main() {
       check('the version records the editor role CLIENT', v1?.created_by_role === 'CLIENT', v1);
 
       const day = await req('GET', `/care/placements/${pid}/day`, { token: clientT });
-      const tasks = day.body?.tasks ?? [];
+      // Night checks (24-hour duty) depend on the clock; counted in C4.
+      const tasks = (day.body?.tasks ?? []).filter((t) => t.type !== 'NIGHT_CHECK');
       check('today has the plan tasks', tasks.length === (canMiss ? 4 : 3), tasks.map((t) => t.title));
       const ev = async (where, params) => (await db.query(`SELECT * FROM care_task_events WHERE placement_id = $1 ${where} ORDER BY at`, [pid, ...params])).rows;
-      const created = await ev(`AND event = 'CREATED'`, []);
+      const created = await ev(`AND event = 'CREATED' AND payload->>'source_type' <> 'NIGHT_CHECK'`, []);
       check('one CREATED event per task, by SYSTEM', created.length === tasks.length && created.every((e) => e.actor_role === 'SYSTEM'), created.length);
       if (canMiss) {
         const missed = await ev(`AND event = 'MISSED'`, []);
@@ -223,7 +238,7 @@ async function main() {
       }
       // Reading the day again creates nothing new.
       await req('GET', `/care/placements/${pid}/day`, { token: clientT });
-      check('reading the day again adds no events', (await ev(`AND event = 'CREATED'`, [])).length === created.length);
+      check('reading the day again adds no events', (await ev(`AND event = 'CREATED' AND payload->>'source_type' <> 'NIGHT_CHECK'`, [])).length === created.length);
 
       const amlo = tasks.find((t) => t.title.startsWith('Amlodipine'));
       const walk = tasks.find((t) => t.title.startsWith('Evening walk'));
@@ -515,7 +530,7 @@ async function main() {
       const stored = cal.body?.plan?.medications ?? [];
       check('daily stores no frequency (old plans do not read as changed)', stored.find((m) => m.name === 'Daily-A') && !('frequency' in stored.find((m) => m.name === 'Daily-A')));
       check('weekly days are stored as numbers', JSON.stringify(stored.find((m) => m.name === 'Weekly-other')?.days_of_week) === JSON.stringify([otherDay]), stored.find((m) => m.name === 'Weekly-other'));
-      const titles = ((await req('GET', `/care/placements/${p2}/day`, { token: clientT })).body?.tasks ?? []).map((t) => t.title.split(' ')[0]);
+      const titles = ((await req('GET', `/care/placements/${p2}/day`, { token: clientT })).body?.tasks ?? []).filter((t) => t.type !== 'NIGHT_CHECK').map((t) => t.title.split(' ')[0]);
       check("today's list: daily, weekly-today, alternate on even days only",
         JSON.stringify(titles.sort()) === JSON.stringify(['Alt-start-2-days-ago', 'Alt-start-today', 'Daily-A', 'Weekly-today']), titles);
 
@@ -806,6 +821,291 @@ async function main() {
         check('both flags put back', back.status === 200, back.status);
       }
     }
+
+    // ════════════════════════════════════════════════════════════════════════
+    if (runs('C4')) {
+      // C1 leaves proof_required on until the end; C4 tests the flag-off path.
+      await req('PUT', '/admin/care-settings', { token: adminT, body: { proof_required: false, allergy_required: false } });
+      console.log('\nC4 · night checks');
+      const rcust = await createCustomer(db, 'Rv');
+      made.customers.push(rcust);
+      const rclientT = await login(db, rcust.phone, [rcust.password]);
+      const nurse4 = await staffWithLogin('SKILLED_CARE', 'Review Nurse', 8);
+      const day4 = await staffWithLogin('SKILLED_CARE', 'Day Nurse', 9);
+      const p4 = await place(nurse4.staffId, rcust.customerId); // 24-hour
+      const pDay = await place(day4.staffId, rcust.customerId);
+      await db.query(`UPDATE placements SET shift_hours = 8, shift_start = '09:00' WHERE id = $1`, [pDay]);
+      const nurse4T = await login(db, nurse4.phone, [PW]);
+      const todayIst = ist().toISOString().slice(0, 10);
+      const m = nowMin();
+      const later = hhmm(Math.min(m + 150, 23 * 60 + 30));
+      const planBody = { medications: [{ name: 'Telma', dose: '40 mg', times: [later] }], activities: [{ type: 'WALK', times: [later] }] };
+      const badNight = await req('PUT', `/care/placements/${p4}/plan`, { token: rclientT, body: { ...planBody, night_checks: 'sometimes' } });
+      check('night_checks must be true, false or AUTO', badNight.status === 400, badNight.status);
+      const pl4 = await req('PUT', `/care/placements/${p4}/plan`, { token: rclientT, body: planBody });
+      check('the family writes the plan', pl4.status === 200 && pl4.body?.plan?.night_checks === null, { status: pl4.status, msg: msg(pl4) });
+      const openSlots = ['00:00', '02:00', '04:00', '06:00', '22:00'].filter((t) => new Date(`${todayIst}T${t}:00+05:30`).getTime() + 15 * 60_000 > Date.now());
+      let tasks4 = (await req('GET', `/care/placements/${p4}/day`, { token: rmT })).body?.tasks ?? [];
+      const nights = () => tasks4.filter((t) => t.type === 'NIGHT_CHECK').map((t) => t.time).sort();
+      check('24-hour duty: night checks for the slots still open today', JSON.stringify(nights()) === JSON.stringify(openSlots), { got: nights(), want: openSlots });
+      check('…asking for a NIGHT photo', JSON.stringify(tasks4.find((t) => t.type === 'NIGHT_CHECK')?.proof?.required) === '["NIGHT"]');
+      await req('PUT', `/care/placements/${pDay}/plan`, { token: rclientT, body: planBody });
+      const dayTasks = (await req('GET', `/care/placements/${pDay}/day`, { token: rmT })).body?.tasks ?? [];
+      check('a 09:00 8-hour shift gets none', !dayTasks.some((t) => t.type === 'NIGHT_CHECK'), dayTasks.map((t) => t.type));
+      const live4 = (await req('GET', `/care/placements/${p4}/plan`, { token: rmT })).body?.plan;
+      const off = await req('PUT', `/care/placements/${p4}/plan`, { token: rmT, body: { medications: live4.medications, activities: live4.activities, night_checks: false } });
+      check('the RM switches night checks off', off.status === 200 && off.body?.plan?.night_checks === false && (off.body?.plan?.changes ?? []).some((c) => /Night checks: automatic → off/.test(c.text)), off.body?.plan?.changes);
+      tasks4 = (await req('GET', `/care/placements/${p4}/day`, { token: rmT })).body?.tasks ?? [];
+      check('…and the open night checks go', nights().length === 0, nights());
+      const keep = await req('PUT', `/care/placements/${p4}/plan`, { token: rclientT, body: { ...planBody, medications: live4.medications, activities: live4.activities, dos: 'Keep water near the bed' } });
+      check('a later save that does not send night_checks keeps it off', keep.status === 200 && keep.body?.plan?.night_checks === false, keep.body?.plan?.night_checks);
+      const auto = await req('PUT', `/care/placements/${p4}/plan`, { token: rmT, body: { medications: live4.medications, activities: live4.activities, dos: 'Keep water near the bed', night_checks: 'AUTO' } });
+      tasks4 = (await req('GET', `/care/placements/${p4}/day`, { token: rmT })).body?.tasks ?? [];
+      check('back to automatic: they return', auto.status === 200 && JSON.stringify(nights()) === JSON.stringify(openSlots), nights());
+
+      console.log('\nC4 · patient check-in task');
+      const ci = await req('POST', '/staff/attendance/check-in', { token: nurse4T, body: { placement_id: p4, latitude: 28.6, longitude: 77.2 } });
+      check('check-in returns the patient check-in task', (ci.status === 201 || ci.status === 200) && !!ci.body?.patient_checkin_task_id, { status: ci.status, msg: msg(ci), b: ci.body });
+      const pct = (await db.query(`SELECT source_type, scheduled_time, window_start, window_end FROM care_tasks WHERE id = $1`, [ci.body?.patient_checkin_task_id])).rows[0];
+      check('…due now, window 0 / +30', pct?.source_type === 'PATIENT_CHECKIN' && Math.abs(new Date(pct.window_end) - new Date(pct.window_start) - 30 * 60_000) < 1000, pct);
+      await req('POST', '/staff/attendance/check-out', { token: nurse4T, body: { latitude: 28.6, longitude: 77.2 } });
+      const ci2 = await req('POST', '/staff/attendance/check-in', { token: nurse4T, body: { placement_id: p4, latitude: 28.6, longitude: 77.2 } });
+      const nPct = Number((await db.query(`SELECT count(*) FROM care_tasks WHERE placement_id = $1 AND source_type = 'PATIENT_CHECKIN' AND task_date = $2`, [p4, todayIst])).rows[0].count);
+      check('checking in again the same day does not add another', (ci2.status === 201 || ci2.status === 200) && nPct === 1, { status: ci2.status, nPct });
+      await req('POST', '/staff/attendance/check-out', { token: nurse4T, body: { latitude: 28.6, longitude: 77.2 } });
+
+      console.log('\nC4 · proof overrides');
+      const ovPath = `/rm/care/placements/${p4}/proof-overrides`;
+      const ovBadType = await req('POST', ovPath, { token: rmT, body: { task_type: 'DANCE', extra_photos: 1, note: 'x' } });
+      const ovNoNote = await req('POST', ovPath, { token: rmT, body: { task_type: 'MEDICATION', extra_photos: 1 } });
+      const ovTooMany = await req('POST', ovPath, { token: rmT, body: { task_type: 'MEDICATION', extra_photos: 5, note: 'x' } });
+      check('override: bad type, no note, more than 3 → 400', ovBadType.status === 400 && ovNoNote.status === 400 && ovTooMany.status === 400, [ovBadType.status, ovNoNote.status, ovTooMany.status]);
+      const ovClient = await req('POST', ovPath, { token: rclientT, body: { task_type: 'MEDICATION', extra_photos: 1, note: 'x' } });
+      check('a client cannot set one (403)', ovClient.status === 403, ovClient.status);
+      await req('POST', ovPath, { token: rmT, body: { task_type: 'MEDICATION', extra_photos: 2, note: 'first try' } });
+      const ov = await req('POST', ovPath, { token: rmT, body: { task_type: 'MEDICATION', extra_photos: 1, note: 'Many tablets: strip and tablets in hand' } });
+      check('the RM asks for one more medicine photo', (ov.status === 201 || ov.status === 200) && JSON.stringify(ov.body?.rules?.MEDICATION?.photos) === '["MEDICINE","MEDICINE"]', ov.body?.rules?.MEDICATION);
+      check('…replacing the earlier one (one active per type)', (ov.body?.items ?? []).filter((o) => o.active).length === 1 && (ov.body?.items ?? []).length === 2, ov.body?.items);
+      tasks4 = (await req('GET', `/care/placements/${p4}/day`, { token: nurse4T })).body?.tasks ?? [];
+      check("the caretaker's task shows the stricter rule", JSON.stringify(tasks4.find((t) => t.type === 'MEDICATION')?.proof?.required) === '["MEDICINE","MEDICINE"]', tasks4.find((t) => t.type === 'MEDICATION')?.proof);
+
+      console.log('\nC4 · tasks reach the review queue');
+      const planId4 = (await db.query(`SELECT id FROM care_plans WHERE placement_id = $1 AND status = 'ACTIVE'`, [p4])).rows[0].id;
+      const slotAgo = (min) => { const d = new Date(Date.now() + 330 * 60_000 - min * 60_000); return { date: d.toISOString().slice(0, 10), time: d.toISOString().slice(11, 16) }; };
+      async function task4(type, title, slot, we) {
+        const { rows: [t] } = await db.query(
+          `INSERT INTO care_tasks (placement_id, plan_id, task_date, source_type, source_id, title, scheduled_time, window_start, window_end)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+          [p4, planId4, slot.date, type, `t4-${Math.random().toString(36).slice(2, 9)}`, title, slot.time, new Date(Date.now() - 30 * 60_000), we ?? new Date(Date.now() + 30 * 60_000)],
+        );
+        return t.id;
+      }
+      const partialT = await task4('MEDICATION', 'Review dose', slotAgo(0));
+      await upload(nurse4T, p4, 'PHOTO', JPEG, 'image/jpeg', 'm.jpg', { task_id: partialT, tag: 'MEDICINE', captured_at: new Date().toISOString() });
+      const pd = await req('POST', `/staff/care/tasks/${partialT}/done`, { token: nurse4T, body: {} });
+      check('one medicine photo where the override asks two → PARTIAL_PROOF, in review', (pd.body?.flags ?? []).includes('PARTIAL_PROOF') && pd.body?.review_status === 'PENDING', pd.body && { f: pd.body.flags, r: pd.body.review_status, msg: msg(pd) });
+      const skipT = tasks4.find((t) => t.type === 'ACTIVITY');
+      const sk = await req('POST', `/staff/care/tasks/${skipT?.id}/skip`, { token: nurse4T, body: { reason: 'Rain, patient tired' } });
+      check('a skip goes to review (D6)', sk.body?.review_status === 'PENDING', sk.body?.review_status);
+      const missT = await task4('MEDICATION', 'Review missed dose', slotAgo(45), new Date(Date.now() - 15 * 60_000));
+      await req('GET', `/care/placements/${p4}/day`, { token: rmT });
+      const openT = await task4('VITAL', 'Review open vital', slotAgo(0));
+
+      const q = await req('GET', '/rm/care/review', { token: rmT });
+      const ids = (q.body?.items ?? []).map((i) => i.task.id);
+      check('the queue has the partial, the skip and the missed task', q.status === 200 && [partialT, skipT?.id, missT].every((x) => ids.includes(x)), { status: q.status, msg: msg(q), n: ids.length });
+      check('…not the open one', !ids.includes(openT));
+      const pi = (q.body?.items ?? []).find((i) => i.task.id === partialT);
+      check('…with photos, flags and what is missing', pi?.files?.length === 1 && pi.files[0].tag === 'MEDICINE' && JSON.stringify(pi.proof.missing) === '["MEDICINE"]' && pi.staff?.name === 'Review Nurse', pi && { files: pi.files, proof: pi.proof });
+      check('…and the rules table', !!q.body?.rules?.MEDICATION && !!q.body?.windows?.MEDICATION);
+      const qMed = await req('GET', '/rm/care/review?type=MEDICATION', { token: rmT });
+      check('type filter: medicines only', (qMed.body?.items ?? []).every((i) => i.task.type === 'MEDICATION') && !(qMed.body?.items ?? []).some((i) => i.task.id === skipT?.id));
+      const qBad = await req('GET', '/rm/care/review?status=MAYBE', { token: rmT });
+      check('a bad status filter → 400', qBad.status === 400, qBad.status);
+      const qClient = await req('GET', '/rm/care/review', { token: rclientT });
+      check('a client cannot open the queue (403)', qClient.status === 403, qClient.status);
+
+      // Another RM, with no placement here.
+      const { rows: [rm2] } = await db.query(
+        `INSERT INTO users (id, role, full_name, phone, password_hash, is_active, branch_id, updated_at)
+         VALUES (gen_random_uuid(), 'RM', 'Other RM', $1, $2, true, $3, NOW()) RETURNING id`,
+        [`84${tag}10`, hash, HQ],
+      );
+      made.users.push(rm2.id);
+      const rm2T = await login(db, `84${tag}10`, [PW]);
+      const q2 = await req('GET', '/rm/care/review', { token: rm2T });
+      check("another RM does not see this household's tasks", q2.status === 200 && !(q2.body?.items ?? []).some((i) => i.placement_id === p4), (q2.body?.items ?? []).length);
+      const act2 = await req('POST', `/rm/care/tasks/${partialT}/review`, { token: rm2T, body: { action: 'APPROVE' } });
+      check('…and cannot review them (403)', act2.status === 403, act2.status);
+
+      console.log('\nC4 · decisions');
+      const badAct = await req('POST', `/rm/care/tasks/${partialT}/review`, { token: rmT, body: { action: 'IGNORE' } });
+      check('an unknown action → 400', badAct.status === 400, badAct.status);
+      const ap = await req('POST', `/rm/care/tasks/${partialT}/review`, { token: rmT, body: { action: 'APPROVE' } });
+      check('approve (no note needed)', (ap.status === 201 || ap.status === 200) && ap.body?.review_status === 'APPROVED', { status: ap.status, msg: msg(ap) });
+      const ap2 = await req('POST', `/rm/care/tasks/${partialT}/review`, { token: rmT, body: { action: 'EXCEPTION', note: 'x' } });
+      check('…and cannot be reviewed again', ap2.status === 400, ap2.status);
+      const exNo = await req('POST', `/rm/care/tasks/${skipT?.id}/review`, { token: rmT, body: { action: 'EXCEPTION' } });
+      check('exception without a note → 400', exNo.status === 400 && /note/i.test(msg(exNo)), msg(exNo));
+      const ex = await req('POST', `/rm/care/tasks/${skipT?.id}/review`, { token: rmT, body: { action: 'EXCEPTION', note: 'Heavy rain, walk not possible' } });
+      check('exception with a note', (ex.status === 201 || ex.status === 200) && ex.body?.review_status === 'EXCEPTION', { status: ex.status, msg: msg(ex) });
+      const escNo = await req('POST', `/rm/care/tasks/${missT}/review`, { token: rmT, body: { action: 'ESCALATE' } });
+      check('escalate without a note → 400', escNo.status === 400, escNo.status);
+      const esc = await req('POST', `/rm/care/tasks/${missT}/review`, { token: rmT, body: { action: 'ESCALATE', note: 'Second missed dose this week' } });
+      check('escalate with a note', (esc.status === 201 || esc.status === 200) && esc.body?.review_status === 'ESCALATED', { status: esc.status, msg: msg(esc) });
+      const escRow = (await db.query(`SELECT severity, title FROM escalation_logs WHERE metadata->>'care_task_id' = $1`, [missT])).rows;
+      check('…creates an escalation', escRow.length === 1 && escRow[0].severity === 'HIGH', escRow);
+      const escN = Number((await db.query(`SELECT count(*) FROM notifications WHERE template = 'CARE_TASK_ESCALATED' AND payload->>'task_id' = $1`, [missT])).rows[0].count);
+      check('…and tells the BM (or Admin when the branch has none)', escN >= 1, escN);
+      const esc2 = await req('POST', `/rm/care/tasks/${missT}/review`, { token: rmT, body: { action: 'ESCALATE', note: 'again' } });
+      check('cannot escalate twice', esc2.status === 400, esc2.status);
+      const after = await req('POST', `/rm/care/tasks/${missT}/review`, { token: rmT, body: { action: 'APPROVE', note: 'Spoke to the family; doctor informed' } });
+      check('an escalated task can still be closed', after.body?.review_status === 'APPROVED', after.body);
+      const openRev = await req('POST', `/rm/care/tasks/${openT}/review`, { token: rmT, body: { action: 'APPROVE' } });
+      check('an open task is not reviewable', openRev.status === 400, openRev.status);
+      const evs = (await db.query(`SELECT task_id, event FROM care_task_events WHERE task_id = ANY($1::uuid[]) AND event IN ('REVIEWED','ESCALATED')`, [[partialT, skipT?.id, missT]])).rows;
+      check('every decision is in the audit trail (4 REVIEWED + 1 ESCALATED)', evs.filter((e) => e.event === 'REVIEWED').length === 4 && evs.filter((e) => e.event === 'ESCALATED').length === 1, evs);
+      const qAppr = await req('GET', '/rm/care/review?status=APPROVED', { token: rmT });
+      check('the APPROVED filter shows them with who decided', (qAppr.body?.items ?? []).some((i) => i.task.id === partialT && i.review.by), (qAppr.body?.items ?? []).length);
+
+      const rmOv = (await req('GET', ovPath, { token: rmT })).body?.items?.find((o) => o.active);
+      const del = await req('DELETE', `${ovPath}/${rmOv?.id}`, { token: rmT });
+      check('the RM switches the override off (kept, inactive)', del.status === 200 && (del.body?.items ?? []).every((o) => !o.active) && JSON.stringify(del.body?.rules?.MEDICATION?.photos) === '["MEDICINE"]', del.body);
+    }
+    if (runs('C5')) {
+      console.log('\nC5 · completion score (D8)');
+      await req('PUT', '/admin/care-settings', { token: adminT, body: { proof_required: false, allergy_required: false } });
+      const scust = await createCustomer(db, 'Sc');
+      made.customers.push(scust);
+      const sclientT = await login(db, scust.phone, [scust.password]);
+      const nurse5 = await staffWithLogin('SKILLED_CARE', 'Score Nurse', 11);
+      const p5 = await place(nurse5.staffId, scust.customerId);
+      const nurse5T = await login(db, nurse5.phone, [PW]);
+      const pl5 = await req('PUT', `/care/placements/${p5}/plan`, { token: sclientT, body: { medications: [{ name: 'Telma', dose: '40 mg', times: ['23:50'] }], activities: [], night_checks: false } });
+      check('the family writes a plan', pl5.status === 200, { status: pl5.status, msg: msg(pl5) });
+      const planId5 = (await db.query(`SELECT id FROM care_plans WHERE placement_id = $1 AND status = 'ACTIVE'`, [p5])).rows[0].id;
+      const today5 = ist().toISOString().slice(0, 10);
+      const dOff = (n) => new Date(Date.parse(`${today5}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
+      let seq = 0;
+      async function past(date, status, { flags = [], review = 'NONE', time } = {}) {
+        seq++;
+        const { rows: [t] } = await db.query(
+          `INSERT INTO care_tasks (placement_id, plan_id, task_date, source_type, source_id, title, scheduled_time, status, flags, review_status, done_at)
+           VALUES ($1, $2, $3, 'MEDICATION', $4, $5, $6, $7, $8::jsonb, $9, $10) RETURNING id`,
+          [p5, planId5, date, `s5-${seq}`, `Score task ${seq}`, time ?? `${String(8 + (seq % 12)).padStart(2, '0')}:00`, status, JSON.stringify(flags), review,
+            status === 'DONE' ? new Date(`${date}T10:00:00+05:30`) : null],
+        );
+        return t.id;
+      }
+      // Day A: 8 scheduled, 6 proven (one PARTIAL_PROOF never reviewed counts), 1 exception, 1 missed → 6/7.
+      const dA = dOff(-1);
+      for (let i = 0; i < 5; i++) await past(dA, 'DONE');
+      const partialA = await past(dA, 'DONE', { flags: ['PARTIAL_PROOF'] });
+      await past(dA, 'SKIPPED', { review: 'EXCEPTION' });
+      const missedA = await past(dA, 'MISSED', { flags: ['MISSED'], review: 'PENDING' });
+      // Day B: a partial still waiting for review is not proven → 1/2.
+      const dB = dOff(-2);
+      await past(dB, 'DONE');
+      await past(dB, 'DONE', { flags: ['PARTIAL_PROOF'], review: 'PENDING' });
+      const sA = await req('GET', `/care/placements/${p5}/score?from=${dA}&to=${dA}`, { token: sclientT });
+      const a = sA.body?.days?.[0];
+      check('8 scheduled, 6 proven, 1 exception → 85.71', sA.status === 200 && a?.scheduled === 8 && a?.done_with_proof === 6 && a?.excepted === 1 && a?.missed === 1 && a?.score === 85.71, { status: sA.status, msg: msg(sA), a });
+      const sB = await req('GET', `/care/placements/${p5}/score?from=${dB}&to=${dB}`, { token: rmT });
+      check('a partial waiting for review is not proven (50)', sB.body?.days?.[0]?.score === 50, sB.body?.days?.[0]);
+      const sRange = await req('GET', `/care/placements/${p5}/score?from=${dB}&to=${dA}`, { token: rmT });
+      check('the average is over tasks, not days (7/9 → 77.78)', sRange.body?.average === 77.78, sRange.body?.average);
+      const sBad = await req('GET', `/care/placements/${p5}/score?from=${dA}&to=${dB}`, { token: rmT });
+      check('from after to → 400', sBad.status === 400, sBad.status);
+      const sOther = await req('GET', `/care/placements/${p5}/score`, { token: clientT });
+      check("another family cannot read this score", sOther.status === 403 || sOther.status === 404, sOther.status);
+      const mine = await req('GET', `/staff/care/score?from=${dB}&to=${dA}`, { token: nurse5T });
+      const mineP = (mine.body?.placements ?? []).find((x) => x.placement_id === p5);
+      check('the caretaker sees their own score', mine.status === 200 && mineP?.average === 77.78 && mineP?.client_name, { status: mine.status, msg: msg(mine), mineP });
+
+      console.log('\nC5 · client summary');
+      const sum = await req('GET', `/care/placements/${p5}/summary?date=${dA}`, { token: sclientT });
+      const dayA = await req('GET', `/care/placements/${p5}/day?date=${dA}`, { token: sclientT });
+      check('summary matches the day view', sum.status === 200 && sum.body?.total === dayA.body?.summary?.total && sum.body?.done === dayA.body?.summary?.done && sum.body?.missed === 1 && sum.body?.skipped === 1 && sum.body?.score === 85.71, { s: sum.body && { t: sum.body.total, d: sum.body.done, m: sum.body.missed, sc: sum.body.score }, day: dayA.body?.summary, msg: msg(sum) });
+      check('…listing the missed and the flagged task', (sum.body?.missed_tasks ?? []).some((t) => t.id === missedA) && (sum.body?.flagged_tasks ?? []).some((t) => t.id === partialA), sum.body && { m: sum.body.missed_tasks, f: sum.body.flagged_tasks });
+      const run1 = await req('POST', '/admin/care-scores/run', { token: adminT, body: { job: 'summary', date: dA } });
+      const run2 = await req('POST', '/admin/care-scores/run', { token: adminT, body: { job: 'summary', date: dA } });
+      const sumN = (await db.query(`SELECT title, body, payload FROM notifications WHERE user_id = $1 AND template = 'CARE_DAILY_SUMMARY' AND payload->>'date' = $2`, [scust.portalUserId, dA])).rows;
+      check('the family gets the daily summary once', run1.status === 201 && run2.status === 201 && sumN.length === 1 && /6\/8 done/.test(sumN[0]?.body) && /85\.71%/.test(sumN[0]?.body), { r: [run1.status, run2.status, msg(run1)], sumN });
+      const runBad = await req('POST', '/admin/care-scores/run', { token: rmT, body: { job: 'summary' } });
+      const runJob = await req('POST', '/admin/care-scores/run', { token: adminT, body: { job: 'dance' } });
+      check('score jobs: Admin only, known jobs only', runBad.status === 403 && runJob.status === 400, [runBad.status, runJob.status]);
+
+      console.log('\nC5 · 3 days under 80 → one escalation');
+      await req('PUT', '/admin/care-settings', { token: adminT, body: { proof_required: true } });
+      for (const n of [-5, -4, -3]) { await past(dOff(n), 'DONE'); await past(dOff(n), 'MISSED', { flags: ['MISSED'], review: 'PENDING' }); }
+      const esc = async () => (await db.query(`SELECT id, title, description FROM escalation_logs WHERE metadata->>'placement_id' = $1 AND metadata->>'kind' = 'CARE_SCORE_STREAK'`, [p5])).rows;
+      const fz1 = await req('POST', '/admin/care-scores/run', { token: adminT, body: { job: 'freeze', date: dOff(-5) } });
+      await req('POST', '/admin/care-scores/run', { token: adminT, body: { job: 'freeze', date: dOff(-4) } });
+      check('two low days: no escalation yet', fz1.status === 201 && (await esc()).length === 0, { s: fz1.status, msg: msg(fz1), e: await esc() });
+      const frozen = (await db.query(`SELECT score_date, score, frozen FROM care_daily_scores WHERE placement_id = $1 ORDER BY score_date`, [p5])).rows;
+      check('frozen rows hold the score', frozen.length === 2 && frozen.every((r) => r.frozen && Number(r.score) === 50), frozen);
+      await req('POST', '/admin/care-scores/run', { token: adminT, body: { job: 'freeze', date: dOff(-3) } });
+      const e3 = await esc();
+      check('the third low day raises exactly one escalation', e3.length === 1 && /3 days/.test(e3[0]?.title), e3);
+      const rmLow = (await db.query(`SELECT body FROM notifications WHERE template = 'CARE_SCORE_LOW' AND payload->>'placement_id' = $1`, [p5])).rows;
+      check('…and the RM is told', rmLow.length === 1, rmLow);
+      await req('POST', '/admin/care-scores/run', { token: adminT, body: { job: 'freeze', date: dOff(-3) } });
+      await req('POST', '/admin/care-scores/run', { token: adminT, body: { job: 'freeze', date: dB } });
+      check('the same streak does not raise another (re-run, 4th low day)', (await esc()).length === 1, (await esc()).length);
+      await req('POST', '/admin/care-scores/run', { token: adminT, body: { job: 'freeze', date: dA } });
+      const fA = (await db.query(`SELECT score FROM care_daily_scores WHERE placement_id = $1 AND score_date = $2`, [p5, dA])).rows[0];
+      check('a frozen day reads back from the table', Number(fA?.score) === 85.71 && (await req('GET', `/care/placements/${p5}/score?from=${dA}&to=${dA}`, { token: rmT })).body?.days?.[0]?.frozen === true, fA);
+      await req('PUT', '/admin/care-settings', { token: adminT, body: { proof_required: false } });
+
+      console.log('\nC5 · accountability and audit trail');
+      const rv = await req('POST', `/rm/care/tasks/${missedA}/review`, { token: rmT, body: { action: 'EXCEPTION', note: 'Hospital visit, family confirmed' } });
+      check('the RM marks the missed dose an exception', rv.status === 201 || rv.status === 200, { s: rv.status, msg: msg(rv) });
+      const sA2 = await req('GET', `/care/placements/${p5}/score?from=${dA}&to=${dA}`, { token: rmT });
+      check('…which leaves it out: 6/6 → 100 (frozen rows follow the next freeze)', sA2.body?.days?.[0]?.frozen === true || sA2.body?.days?.[0]?.score === 100, sA2.body?.days?.[0]);
+      await req('POST', '/admin/care-scores/run', { token: adminT, body: { job: 'freeze', date: dA } });
+      check('re-freezing picks up the decision (100)', Number((await db.query(`SELECT score FROM care_daily_scores WHERE placement_id = $1 AND score_date = $2`, [p5, dA])).rows[0]?.score) === 100);
+      const acc = await req('GET', `/rm/care/staff/${nurse5.staffId}/accountability?from=${dOff(-6)}&to=${today5}`, { token: rmT });
+      const accRow = (acc.body?.flagged ?? []).find((f) => f.task_id === missedA);
+      check('accountability: per-household days, decisions and who decided', acc.status === 200 && (acc.body?.placements ?? []).some((x) => x.placement_id === p5 && x.days.length >= 6) && accRow?.review?.status === 'EXCEPTION' && accRow?.review?.by && acc.body?.decisions?.exception >= 2, { s: acc.status, msg: msg(acc), accRow, d: acc.body?.decisions });
+      const { rows: [rm3] } = await db.query(
+        `INSERT INTO users (id, role, full_name, phone, password_hash, is_active, branch_id, updated_at)
+         VALUES (gen_random_uuid(), 'RM', 'Third RM', $1, $2, true, $3, NOW()) RETURNING id`,
+        [`84${tag}11`, hash, HQ],
+      );
+      made.users.push(rm3.id);
+      const rm3T = await login(db, `84${tag}11`, [PW]);
+      const acc3 = await req('GET', `/rm/care/staff/${nurse5.staffId}/accountability`, { token: rm3T });
+      const accLong = await req('GET', `/rm/care/staff/${nurse5.staffId}/accountability?from=${dOff(-40)}&to=${today5}`, { token: rmT });
+      check('another RM → 403; more than 31 days → 400', acc3.status === 403 && accLong.status === 400, [acc3.status, accLong.status]);
+      const aud = await req('GET', `/care/placements/${p5}/audit?from=${dA}&to=${today5}`, { token: rmT });
+      const revEv = (aud.body?.items ?? []).find((e) => e.event === 'REVIEWED' && e.task.id === missedA);
+      check('audit trail: the decision with who and when', aud.status === 200 && revEv?.actor?.role === 'RM' && revEv?.actor?.name && revEv?.payload?.note && revEv?.task?.title, { s: aud.status, msg: msg(aud), revEv });
+      const audLong = await req('GET', `/care/placements/${p5}/audit?from=${dOff(-40)}&to=${today5}`, { token: rmT });
+      check('audit: more than 31 days → 400', audLong.status === 400, audLong.status);
+
+      console.log('\nC5 · weekly audit PDF');
+      const ph = await upload(nurse5T, p5, 'PHOTO', REAL_JPEG, 'image/jpeg', 'proof.jpg');
+      const phRow = (await db.query(`SELECT storage_key, size FROM care_files WHERE id = $1`, [ph.body?.id])).rows[0];
+      // Pin the stored photo to a day-A task (care_files is append-only: a new row, same object).
+      await db.query(`INSERT INTO care_files (placement_id, kind, storage_key, mime_type, size, task_id, tag, uploaded_role) VALUES ($1, 'PHOTO', $2, 'image/jpeg', $3, $4, 'MEDICINE', 'STAFF')`, [p5, phRow?.storage_key, phRow?.size, partialA]);
+      const pdf = await raw('GET', `/care/placements/${p5}/audit-report?week=${dA}`, { token: sclientT });
+      const buf = Buffer.from(await pdf.arrayBuffer());
+      if (process.env.SAVE_PDF) require('fs').writeFileSync(process.env.SAVE_PDF, buf);
+      const pages = (buf.toString('latin1').match(/\/Type \/Page[^s]/g) ?? []).length;
+      check('one cover page + 7 day pages (no blank pages)', pages === 8, pages);
+      check('...with the proof photo embedded', /\/Subtype \/Image/.test(buf.toString('latin1')), buf.length);
+      check('the family downloads the week as a PDF', pdf.status === 200 && /application\/pdf/.test(pdf.headers.get('content-type') ?? '') && buf.slice(0, 5).toString() === '%PDF-' && buf.length > 2000, { s: pdf.status, ct: pdf.headers.get('content-type'), n: buf.length });
+      const pdfW = await raw('GET', `/care/placements/${p5}/audit-report?week=2026-W01`, { token: rmT });
+      check('…an ISO week works too', pdfW.status === 200, pdfW.status);
+      const pdfBad = await req('GET', `/care/placements/${p5}/audit-report?week=soon`, { token: rmT });
+      const pdfOther = await req('GET', `/care/placements/${p5}/audit-report`, { token: clientT });
+      check("bad week → 400; another family's PDF → refused", pdfBad.status === 400 && (pdfOther.status === 403 || pdfOther.status === 404), [pdfBad.status, pdfOther.status]);
+
+      console.log('\nC5 · compliance');
+      const comp = await req('GET', '/rm/care/compliance', { token: rmT });
+      const cRow = (comp.body?.items ?? []).find((r) => r.placement_id === p5);
+      check('compliance rows carry score_today and score_7d', comp.status === 200 && cRow && 'score_today' in cRow.care && cRow.care.score_7d !== undefined, cRow?.care);
+    }
   } finally {
     // Put the settings back as they were (the log keeps the trail).
     if (settingsBefore && adminT) {
@@ -820,6 +1120,9 @@ async function main() {
     if (made.placements.length) {
       await db.query(`DELETE FROM escalation_logs WHERE metadata->>'placement_id' = ANY($1::text[])`, [made.placements]).catch(() => {});
       await db.query(`DELETE FROM deployments WHERE placement_id = ANY($1::uuid[])`, [made.placements]).catch(() => {});
+      // C4 checks in: the shift and the attendance it marks.
+      await db.query(`DELETE FROM staff_daily_attendance WHERE placement_id = ANY($1::uuid[])`, [made.placements]).catch(() => {});
+      await db.query(`DELETE FROM shift_logs WHERE placement_id = ANY($1::uuid[])`, [made.placements]).catch(() => {});
       const del = await db.query(`DELETE FROM placements WHERE id = ANY($1::uuid[])`, [made.placements]).catch((e) => ({ error: e.message }));
       check('deleting the placement cascades through the append-only tables', !del.error, del.error);
       const left = Number((await db.query(`SELECT (SELECT count(*) FROM care_task_events WHERE placement_id = ANY($1::uuid[])) + (SELECT count(*) FROM care_files WHERE placement_id = ANY($1::uuid[])) AS n`, [made.placements])).rows[0].n);
