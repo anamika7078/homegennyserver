@@ -967,20 +967,30 @@ export class CarePlanService {
       taskId: task.id, placementId: ctx.placement.id, event: 'SKIPPED', actorId: user.id, actorRole: 'STAFF',
       payload: { reason, previous_status: task.status },
     });
-    return this.taskDto(updated);
+    return this.fullDto(updated);
   }
 
   /** The caretaker saw the reminder: reminders for this task stop. */
   async acknowledge(user: AuthUser, taskId: string) {
     const { task, ctx } = await this.taskForStaff(user, taskId);
     if (task.status !== 'PENDING') throw new BadRequestException(`This task is already ${task.status.toLowerCase()}.`);
-    if (task.acknowledgedAt) return this.taskDto(task);
+    if (task.acknowledgedAt) return this.fullDto(task);
     const updated = await this.prisma.careTask.update({ where: { id: task.id }, data: { acknowledgedAt: new Date(), updatedAt: new Date() } });
     await this.events.log({
       taskId: task.id, placementId: ctx.placement.id, event: 'ACKED', actorId: user.id, actorRole: 'STAFF',
       payload: { reminders_sent: task.reminderCount },
     });
-    return this.taskDto(updated);
+    return this.fullDto(updated);
+  }
+
+  /** One task as the day view shows it (target and proof included), so the app can swap its card for the answer. */
+  private async fullDto(t: CareTask) {
+    const [plan, rules, files] = await Promise.all([
+      t.planId ? this.prisma.carePlan.findUnique({ where: { id: t.planId } }) : null,
+      this.rulesFor(t.placementId),
+      this.prisma.careFile.findMany({ where: { taskId: t.id }, select: { taskId: true, kind: true, tag: true } }),
+    ]);
+    return this.taskDto(t, plan, { rules, files });
   }
 
   /** The caretaker's own view: every active care placement, today's list, today's report. */
