@@ -54,3 +54,6 @@ scratch/_demo_payslip*.pdf
 
 # written by DUMP=1 node scratch/_live_test_staff_tracking.js
 scratch/_staff_tracking_samples.json
+
+# Care proof manual-test fixture: ids and test logins (scratch/_seed_care_proof_fixture.js).
+scratch/.care_proof_fixture.json
