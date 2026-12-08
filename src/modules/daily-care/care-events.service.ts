@@ -12,7 +12,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 
 export type CareEvent =
   | 'CREATED' | 'REMINDED' | 'ACKED' | 'DONE' | 'SKIPPED' | 'MISSED'
-  | 'FLAGGED' | 'REVIEWED' | 'ESCALATED' | 'REMOVED';
+  | 'FLAGGED' | 'REVIEWED' | 'ESCALATED' | 'REMOVED' | 'MOVED';
 
 export interface CareEventInput {
   taskId: string;

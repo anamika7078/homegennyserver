@@ -6,6 +6,11 @@
  *       care_settings_log (and the two deliberate ways around it); every task
  *       action leaves an audit event; care plan versions record the editor
  *       role; Admin care settings (read, validate, change, log, roles)
+ *   C1  proof upload: JPEG ≤ 2 MB / MP4, tag, capture time vs server, window
+ *       (backdating refused, late flagged), GPS vs home (far / none flagged),
+ *       sha256 + device_meta stored, staff-only, IDOR; done takes the task's
+ *       own proof and refuses another task's; plan change keeps a task with
+ *       proof; RM prescription; date-wise gallery (client 90 days, RM any)
  *
  *   node scratch/_live_test_care_proof.js        (npm run test:proof)
  */
@@ -82,6 +87,9 @@ async function login(db, phone, passwords = PASSWORDS) {
 const ist = () => new Date(Date.now() + 330 * 60_000);
 const hhmm = (minutes) => `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
 const nowMin = () => ist().getUTCHours() * 60 + ist().getUTCMinutes();
+const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(300, 7), Buffer.from([0xff, 0xd9])]);
+const BIG_JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(2.1 * 1024 * 1024, 7)]);
+const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from('ftypmp42'), Buffer.alloc(500, 1)]);
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
 
 async function upload(token, placementId, kind, buf, mime, name, extra = {}) {
@@ -292,6 +300,168 @@ async function main() {
       const win = { ...settingsBefore.windows, MEAL: { before: 40, after: 50 } };
       const w2 = await req('PUT', '/admin/care-settings', { token: adminT, body: { windows: win } });
       check('Admin edits one task window', w2.status === 200 && (w2.body?.settings ?? []).find((s) => s.key === 'windows')?.value?.MEAL?.after === 50, { status: w2.status, msg: msg(w2) });
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    if (runs('C1')) {
+      console.log('\nC1 · setup');
+      const other = await createCustomer(db, 'PrX');
+      made.customers.push(other);
+      const sc2 = await staffWithLogin('SKILLED_CARE', 'Other Nurse', 2);
+      const pid2 = await place(sc2.staffId, other.customerId);
+      const HOME = { lat: 30.3165, lng: 78.0322 };
+      const home = await req('PATCH', `/rm/clients/${cust.customerId}/home-location`, { token: rmT, body: HOME });
+      check('RM sets the client home on the map', home.status === 200, { status: home.status, msg: msg(home) });
+
+      const m = nowMin();
+      const nowT = hhmm(m);
+      const laterT = hhmm(Math.min(m + 150, 23 * 60 + 59));
+      const canLater = m + 150 <= 23 * 60 + 59;
+      const cur = await req('GET', `/care/placements/${pid}/plan`, { token: clientT });
+      const planBody = {
+        medications: [
+          { name: 'Telmisartan', dose: '40 mg', times: [nowT] },
+          { name: 'Atorvastatin', dose: '10 mg', times: [laterT] },
+          { name: 'Pantoprazole', dose: '40 mg', times: [nowT] },
+        ],
+        vitals: [{ type: 'SUGAR_FASTING', times: [nowT] }],
+        activities: [{ type: 'BATH', title: 'Sponge bath', times: [nowT] }, { type: 'WALK', title: 'Walk', times: [nowT], duration_min: 20 }],
+      };
+      const saved = await req('PUT', `/care/placements/${pid}/plan`, { token: clientT, body: planBody });
+      check('client saves a plan with tasks due now', saved.status === 200, { status: saved.status, msg: msg(saved), had: !!cur.body });
+      const day = (await req('GET', `/care/placements/${pid}/day`, { token: clientT })).body;
+      const t = (title) => (day?.tasks ?? []).find((x) => x.title.startsWith(title) && x.status === 'PENDING');
+      const telmi = t('Telmisartan');
+      const panto = t('Pantoprazole');
+      const ator = t('Atorvastatin');
+      const sugar = t('Check Sugar');
+      const bath = t('Sponge bath');
+      const walk = t('Walk');
+      check('tasks carry their proof window', telmi?.window_start && telmi?.window_end
+        && Date.parse(telmi.window_end) - Date.parse(telmi.window_start) === 60 * 60_000, telmi);
+      check('a BATH gets the ±60 window', bath && Date.parse(bath.window_end) - Date.parse(bath.window_start) === 120 * 60_000, bath);
+      check('a walk gets start → start + its 20 min', walk && Date.parse(walk.window_end) - Date.parse(walk.window_start) === 20 * 60_000, walk);
+
+      const nowIso = () => new Date().toISOString();
+      const proof = (task, extra = {}, buf = JPEG, mime = 'image/jpeg', kind = 'PHOTO', token = scT, placement = pid) =>
+        upload(token, placement, kind, buf, mime, kind === 'VIDEO' ? 'v.mp4' : 'p.jpg', {
+          task_id: task?.id, tag: 'MEDICINE', captured_at: nowIso(), lat: HOME.lat + 0.0002, lng: HOME.lng, ...extra,
+        });
+
+      console.log('\nC1 · upload rules');
+      const ok1 = await proof(telmi, { device_meta: { Make: 'TestPhone', DateTimeOriginal: '2026:12:09 08:00:00' } });
+      check('a fresh JPEG at home is accepted', ok1.status === 201 || ok1.status === 200, { status: ok1.status, msg: msg(ok1) });
+      check('…distance is a few metres, no flags', ok1.body?.distance_m < 50 && (ok1.body?.flags_added ?? []).length === 0, ok1.body);
+      const row = (await db.query(`SELECT task_id, tag, sha256, device_meta, captured_at, uploaded_role FROM care_files WHERE id = $1`, [ok1.body?.id])).rows[0];
+      check('stored with task, tag, sha256 and device_meta', row?.task_id === telmi?.id && row?.tag === 'MEDICINE' && /^[0-9a-f]{64}$/.test(row?.sha256 ?? '')
+        && row?.device_meta?.Make === 'TestPhone' && row?.uploaded_role === 'STAFF', row);
+      const big = await proof(telmi, {}, BIG_JPEG);
+      check('a 2.1 MB photo is refused (400)', big.status === 400 && /2 MB/.test(msg(big)), { status: big.status, msg: msg(big) });
+      const png = await proof(telmi, {}, PNG, 'image/png');
+      check('a PNG is refused as proof (400)', png.status === 400 && /JPEG/.test(msg(png)), msg(png));
+      const fake = await proof(telmi, {}, Buffer.from('not really a jpeg'), 'image/jpeg');
+      check('a file that only claims to be JPEG is refused', fake.status === 400, msg(fake));
+      const badTag = await proof(telmi, { tag: 'SELFIE' });
+      check('an unknown tag is refused', badTag.status === 400 && /tag/.test(msg(badTag)), msg(badTag));
+      const noTime = await proof(telmi, { captured_at: '' });
+      check('captured_at is required', noTime.status === 400 && /captured_at/.test(msg(noTime)), msg(noTime));
+      const old = await proof(telmi, { captured_at: new Date(Date.now() - 20 * 60_000).toISOString() });
+      check('a photo taken 20 min ago is refused (clock check)', old.status === 400 && /date and time/.test(msg(old)), msg(old));
+      const future = await proof(telmi, { captured_at: new Date(Date.now() + 20 * 60_000).toISOString() });
+      check('…and one 20 min in the future', future.status === 400, msg(future));
+      if (canLater) {
+        const early = await proof(ator);
+        check('a photo before the task window opens is refused (anti-backdating)', early.status === 400 && /before the task/.test(msg(early)), msg(early));
+      } else {
+        console.log('  (skipped the early-photo check: too close to midnight)');
+      }
+      const far = await proof(panto, { lat: HOME.lat + 0.01 });
+      check('a photo 1 km from home is accepted…', far.status === 201 || far.status === 200, { status: far.status, msg: msg(far) });
+      check('…and flags GPS_MISMATCH', (far.body?.flags_added ?? []).includes('GPS_MISMATCH') && far.body?.distance_m > 1000, far.body);
+      const pantoRow = (await db.query(`SELECT flags, review_status FROM care_tasks WHERE id = $1`, [panto?.id])).rows[0];
+      check('the task is flagged and waits for RM review', (pantoRow?.flags ?? []).includes('GPS_MISMATCH') && pantoRow?.review_status === 'PENDING', pantoRow);
+      const flagEv = (await db.query(`SELECT * FROM care_task_events WHERE task_id = $1 AND event = 'FLAGGED'`, [panto?.id])).rows;
+      check('a FLAGGED event records it', flagEv.length === 1 && flagEv[0].payload.distance_m > 1000, flagEv[0]);
+      const noGps = await proof(sugar, { tag: 'READING', lat: '', lng: '' });
+      check('a photo without GPS is accepted but flagged', (noGps.status === 201 || noGps.status === 200) && (noGps.body?.flags_added ?? []).includes('GPS_MISMATCH'), noGps.body ?? msg(noGps));
+      const badGps = await proof(sugar, { tag: 'READING', lat: 123, lng: 500 });
+      check('an impossible location is refused', badGps.status === 400, msg(badGps));
+      const video = await proof(walk, { tag: 'MOBILITY' }, MP4, 'video/mp4', 'VIDEO');
+      check('an MP4 is accepted as mobility proof', video.status === 201 || video.status === 200, { status: video.status, msg: msg(video) });
+      const plainVideo = await upload(scT, pid, 'VIDEO', MP4, 'video/mp4', 'v.mp4');
+      check('a VIDEO without task_id is refused', plainVideo.status === 400, msg(plainVideo));
+      const plainPng = await upload(scT, pid, 'PHOTO', PNG, 'image/png', 'r.png');
+      check('an ordinary photo (no task) still works as before', plainPng.status === 201 || plainPng.status === 200, msg(plainPng));
+
+      console.log('\nC1 · who may upload');
+      const asClient = await proof(telmi, {}, JPEG, 'image/jpeg', 'PHOTO', clientT);
+      check('the client cannot upload proof (403)', asClient.status === 403, asClient.status);
+      const asRm = await proof(telmi, {}, JPEG, 'image/jpeg', 'PHOTO', rmT);
+      check('the RM cannot upload proof (403)', asRm.status === 403, asRm.status);
+      const sc2T = await login(db, sc2.phone, [PW]);
+      const cross = await proof(telmi, {}, JPEG, 'image/jpeg', 'PHOTO', sc2T);
+      check("another client's caretaker cannot upload here (404)", cross.status === 404, cross.status);
+      const otherClientT = await login(db, other.phone, [other.password]);
+      const day2 = (await req('GET', `/care/placements/${pid2}/day`, { token: otherClientT })).body;
+      const otherTask = (day2?.tasks ?? [])[0];
+      const wrongPlacement = await proof({ id: telmi?.id }, {}, JPEG, 'image/jpeg', 'PHOTO', sc2T, pid2);
+      check('a task of another placement is refused', wrongPlacement.status === 400 && /not a task of this placement/.test(msg(wrongPlacement)), { status: wrongPlacement.status, msg: msg(wrongPlacement), otherTask: !!otherTask });
+      const rx = await upload(rmT, pid, 'PRESCRIPTION', PNG, 'image/png', 'rx.png');
+      check('the RM can attach a prescription now (D1)', rx.status === 201 || rx.status === 200, { status: rx.status, msg: msg(rx) });
+
+      console.log('\nC1 · done uses the proof');
+      const d1 = await req('POST', `/staff/care/tasks/${telmi?.id}/done`, { token: scT, body: {} });
+      check('done without listing files picks up the task’s own proof', (d1.status === 200 || d1.status === 201) && (d1.body?.photo_file_ids ?? []).includes(ok1.body?.id), d1.body ?? msg(d1));
+      const doneAt = (await db.query(`SELECT submitted_at FROM care_tasks WHERE id = $1`, [telmi?.id])).rows[0]?.submitted_at;
+      check('…and records the server time of submission', !!doneAt, doneAt);
+      const late = await proof(telmi);
+      check('no more proof once the task is done', late.status === 400 && /already done/.test(msg(late)), msg(late));
+      const steal = await req('POST', `/staff/care/tasks/${bath?.id}/done`, { token: scT, body: { photo_file_ids: [far.body?.id] } });
+      check("another task's proof cannot close this one", steal.status === 400 && /another task/.test(msg(steal)), { status: steal.status, msg: msg(steal) });
+      const vdone = await req('POST', `/staff/care/tasks/${walk?.id}/done`, { token: scT, body: { photo_file_ids: [video.body?.id] } });
+      check('a video closes the walk', vdone.status === 200 || vdone.status === 201, { status: vdone.status, msg: msg(vdone) });
+
+      console.log('\nC1 · plan change keeps a task that has proof');
+      const live = (await req('GET', `/care/placements/${pid}/plan`, { token: clientT })).body?.plan;
+      const meds = (live?.medications ?? []).map((x) => (x.name === 'Pantoprazole' ? { ...x, dose: '20 mg' } : x));
+      const ch = await req('PUT', `/care/placements/${pid}/plan`, { token: clientT, body: { medications: meds, vitals: live?.vitals, activities: live?.activities } });
+      check('client lowers a dose', ch.status === 200, { status: ch.status, msg: msg(ch) });
+      const kept = (await db.query(`SELECT id, title, plan_id FROM care_tasks WHERE id = $1`, [panto?.id])).rows[0];
+      const activeId = (await db.query(`SELECT id FROM care_plans WHERE placement_id = $1 AND status = 'ACTIVE'`, [pid])).rows[0]?.id;
+      check('the pending task with proof keeps its id, moves to the new plan, new title', kept && kept.plan_id === activeId && /20 mg/.test(kept.title), kept);
+      const movedEv = (await db.query(`SELECT * FROM care_task_events WHERE task_id = $1 AND event = 'MOVED'`, [panto?.id])).rows;
+      check('…with a MOVED event', movedEv.length === 1, movedEv.length);
+      const atorGone = canLater ? (await db.query(`SELECT count(*) FROM care_tasks WHERE id = $1`, [ator?.id])).rows[0].count : '0';
+      check('a pending task without proof is still replaced', atorGone === '0', atorGone);
+
+      console.log('\nC1 · gallery');
+      const gc = await req('GET', `/care/placements/${pid}/gallery`, { token: clientT });
+      const todayGroups = gc.body?.days?.[0]?.groups ?? [];
+      check('the client sees today’s proof grouped by task', gc.status === 200 && todayGroups.some((g) => g.task?.id === telmi?.id && g.files.some((f) => f.id === ok1.body?.id)), { status: gc.status, msg: msg(gc) });
+      const farFile = todayGroups.flatMap((g) => g.files).find((f) => f.id === far.body?.id);
+      check('…with the far photo marked GPS mismatch', farFile?.gps_mismatch === true && farFile?.distance_m > 1000, farFile);
+      check('…and ordinary photos in their own group', todayGroups.some((g) => g.task === null && g.files.some((f) => f.id === plainPng.body?.id)));
+      check('…but not the RM’s prescription', !todayGroups.flatMap((g) => g.files).some((f) => f.id === rx.body?.id));
+      const gr = await req('GET', `/care/placements/${pid}/gallery`, { token: rmT });
+      check('the RM sees it too', gr.status === 200 && gr.body?.total === gc.body?.total, [gr.status, gr.body?.total, gc.body?.total]);
+      const gs = await req('GET', `/care/placements/${pid}/gallery`, { token: scT });
+      check('the caretaker does not get the gallery (403)', gs.status === 403, gs.status);
+      const gx = await req('GET', `/care/placements/${pid}/gallery`, { token: otherClientT });
+      check('another client cannot open it (404)', gx.status === 404, gx.status);
+      // An old photo (inserts are allowed on the append-only table).
+      const oldDate = new Date(Date.now() - 120 * 86_400_000);
+      const oldDay = new Date(oldDate.getTime() + 330 * 60_000).toISOString().slice(0, 10);
+      await db.query(
+        `INSERT INTO care_files (placement_id, kind, storage_key, mime_type, size, uploaded_role, captured_at, created_at)
+         VALUES ($1, 'PHOTO', 'care/test/old.jpg', 'image/jpeg', 10, 'STAFF', $2, $2)`,
+        [pid, oldDate],
+      );
+      const gcOld = await req('GET', `/care/placements/${pid}/gallery?from=${oldDay}&to=${oldDay}`, { token: clientT });
+      check('the client cannot go back 120 days (limited to 90)', gcOld.status === 200 && gcOld.body?.total === 0 && !!gcOld.body?.limited_from, gcOld.body);
+      const grOld = await req('GET', `/care/placements/${pid}/gallery?from=${oldDay}&to=${oldDay}`, { token: rmT });
+      check('the RM can', grOld.status === 200 && grOld.body?.total === 1, grOld.body);
+      const tooLong = await req('GET', `/care/placements/${pid}/gallery?from=2026-01-01&to=2026-03-01`, { token: rmT });
+      check('more than 31 days at once is refused', tooLong.status === 400, tooLong.status);
     }
   } finally {
     // Put the settings back as they were (the log keeps the trail).

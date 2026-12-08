@@ -165,6 +165,21 @@ export class CareAccessService {
     }
   }
 
+  /**
+   * Where the client lives: their saved home pin, else the pin of the staff
+   * request this placement filled. Null when neither is known.
+   */
+  async homeOf(p: Pick<Placement, 'clientId' | 'metadata'>): Promise<{ lat: number; lng: number; source: 'CLIENT' | 'STAFF_REQUEST' } | null> {
+    const c = await this.prisma.financeCustomer.findUnique({ where: { id: p.clientId }, select: { lat: true, lng: true } });
+    if (c?.lat != null && c?.lng != null) return { lat: Number(c.lat), lng: Number(c.lng), source: 'CLIENT' };
+    const meta = (p.metadata && typeof p.metadata === 'object' && !Array.isArray(p.metadata) ? p.metadata : {}) as Record<string, unknown>;
+    if (typeof meta.staff_request_id === 'string') {
+      const sr = await this.prisma.staffRequest.findUnique({ where: { id: meta.staff_request_id }, select: { lat: true, lng: true } }).catch(() => null);
+      if (sr?.lat != null && sr?.lng != null) return { lat: Number(sr.lat), lng: Number(sr.lng), source: 'STAFF_REQUEST' };
+    }
+    return null;
+  }
+
   /** The staff record behind a STAFF login. */
   async staffForUser(userId: string) {
     const staff = await this.prisma.staffApplicant.findFirst({

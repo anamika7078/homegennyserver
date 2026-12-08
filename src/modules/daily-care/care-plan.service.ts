@@ -21,6 +21,8 @@ import {
 } from './care-access.service';
 import { CareFilesService } from './care-files.service';
 import { CareEventsService } from './care-events.service';
+import { CareSettingsService, Window } from './care-settings.service';
+import { computeWindow } from './proof-rules';
 
 /**
  * Phase C — the client's care plan for a caretaker, and the caretaker's day.
@@ -76,6 +78,7 @@ export class CarePlanService {
     private readonly access: CareAccessService,
     private readonly files: CareFilesService,
     private readonly events: CareEventsService,
+    private readonly settings: CareSettingsService,
   ) {}
 
   // ── Plan ──────────────────────────────────────────────────────────────────
@@ -352,14 +355,46 @@ export class CarePlanService {
     });
 
     // Today's not-yet-done ticks move to the new plan; done ones stay as they were.
+    // A pending tick that already has proof uploaded keeps its id (proof files
+    // are append-only and point at it) when the new plan still has it.
     const today = istNow().date;
-    const stale = { placementId, taskDate: { gte: dbDate(today) }, status: 'PENDING', planId: { not: created.id } };
-    const removed = await this.prisma.careTask.findMany({ where: stale, select: { id: true, title: true, scheduledTime: true } });
+    const stale = await this.prisma.careTask.findMany({
+      where: { placementId, taskDate: { gte: dbDate(today) }, status: 'PENDING', planId: { not: created.id } },
+      select: { id: true, title: true, scheduledTime: true, sourceType: true, sourceId: true },
+    });
+    const withProof = new Set(
+      stale.length
+        ? (await this.prisma.careFile.findMany({ where: { taskId: { in: stale.map((t) => t.id) } }, select: { taskId: true } })).map((f) => f.taskId!)
+        : [],
+    );
+    const fresh = new Map(
+      (await this.rowsFor(created, today)).map((r) => [`${r.sourceType}|${r.sourceId}|${r.scheduledTime}`, r]),
+    );
+    const moved: typeof stale = [];
+    const removed: typeof stale = [];
+    for (const t of stale) {
+      const next = fresh.get(`${t.sourceType}|${t.sourceId}|${t.scheduledTime}`);
+      if (withProof.has(t.id) && next) {
+        await this.prisma.careTask.update({
+          where: { id: t.id },
+          data: { planId: created.id, title: next.title, windowStart: next.windowStart, windowEnd: next.windowEnd, updatedAt: new Date() },
+        });
+        moved.push(t);
+      } else {
+        removed.push(t);
+      }
+    }
     await this.prisma.careTask.deleteMany({ where: { id: { in: removed.map((t) => t.id) } } });
-    await this.events.logMany(removed.map((t) => ({
-      taskId: t.id, placementId, event: 'REMOVED' as const, actorId, actorRole,
-      payload: { reason: 'PLAN_CHANGED', new_plan_version: created.version, title: t.title, time: t.scheduledTime },
-    })));
+    await this.events.logMany([
+      ...removed.map((t) => ({
+        taskId: t.id, placementId, event: 'REMOVED' as const, actorId, actorRole,
+        payload: { reason: 'PLAN_CHANGED', new_plan_version: created.version, title: t.title, time: t.scheduledTime },
+      })),
+      ...moved.map((t) => ({
+        taskId: t.id, placementId, event: 'MOVED' as const, actorId, actorRole,
+        payload: { reason: 'PLAN_CHANGED_PROOF_KEPT', new_plan_version: created.version, title: t.title, time: t.scheduledTime },
+      })),
+    ]);
     await this.ensureTasks(created, today);
 
     await this.access.notify(
@@ -374,21 +409,38 @@ export class CarePlanService {
 
   // ── Daily checklist ───────────────────────────────────────────────────────
 
-  /** Creates the plan's tasks for `date` if they don't exist yet. Idempotent. */
-  private async ensureTasks(plan: CarePlan, date: string) {
-    const rows: Prisma.CareTaskCreateManyInput[] = [];
+  /** The tasks a plan schedules on `date`, each with its proof window. */
+  private async rowsFor(plan: CarePlan, date: string) {
+    const windows = await this.settings.get('windows');
+    const rows: (Prisma.CareTaskCreateManyInput & { windowStart: Date; windowEnd: Date })[] = [];
     const base = { placementId: plan.placementId, planId: plan.id, taskDate: dbDate(date) };
+    const push = (r: Omit<Prisma.CareTaskCreateManyInput, 'placementId' | 'planId' | 'taskDate'>, type: string, duration?: number) => {
+      const w = computeWindow(type, date, r.scheduledTime, windows as Record<string, Window>, duration);
+      rows.push({ ...base, ...r, windowStart: w.start, windowEnd: w.end });
+    };
     for (const m of plan.medications as Med[]) {
       if ((m.start_date && date < m.start_date) || (m.end_date && date > m.end_date)) continue;
       const food = m.food_relation && m.food_relation !== 'ANY' ? ` · ${m.food_relation.toLowerCase()} food` : '';
-      for (const t of m.times) rows.push({ ...base, sourceType: 'MEDICATION', sourceId: m.id, scheduledTime: t, title: `${m.name} ${m.dose}${m.unit ? ` ${m.unit}` : ''}${food}`.slice(0, 255) });
+      for (const t of m.times) push({ sourceType: 'MEDICATION', sourceId: m.id, scheduledTime: t, title: `${m.name} ${m.dose}${m.unit ? ` ${m.unit}` : ''}${food}`.slice(0, 255) }, 'MEDICATION');
     }
     for (const v of plan.vitals as Vital[]) {
-      for (const t of v.times) rows.push({ ...base, sourceType: 'VITAL', sourceId: v.id, scheduledTime: t, title: `Check ${VITAL_DEFS[v.type]?.label ?? v.type}` });
+      for (const t of v.times) push({ sourceType: 'VITAL', sourceId: v.id, scheduledTime: t, title: `Check ${VITAL_DEFS[v.type]?.label ?? v.type}` }, 'VITAL');
     }
     for (const a of plan.activities as Activity[]) {
-      for (const t of a.times) rows.push({ ...base, sourceType: 'ACTIVITY', sourceId: a.id, scheduledTime: t, title: `${a.title}${a.duration_min ? ` (${a.duration_min} min)` : ''}`.slice(0, 255) });
+      for (const t of a.times) {
+        push(
+          { sourceType: 'ACTIVITY', sourceId: a.id, scheduledTime: t, title: `${a.title}${a.duration_min ? ` (${a.duration_min} min)` : ''}`.slice(0, 255) },
+          a.type === 'BATH' ? 'BATH' : 'ACTIVITY',
+          a.duration_min,
+        );
+      }
     }
+    return rows;
+  }
+
+  /** Creates the plan's tasks for `date` if they don't exist yet. Idempotent. */
+  private async ensureTasks(plan: CarePlan, date: string) {
+    const rows = await this.rowsFor(plan, date);
     if (!rows.length) return;
     const made = await this.prisma.careTask.createManyAndReturn({ data: rows, skipDuplicates: true, select: { id: true, sourceType: true, scheduledTime: true } });
     await this.events.logMany(made.map((t) => ({
@@ -438,6 +490,10 @@ export class CarePlanService {
       notes: t.notes,
       photo_file_ids: t.photoFileIds,
       done_at: t.doneAt,
+      window_start: t.windowStart,
+      window_end: t.windowEnd,
+      flags: t.flags,
+      review_status: t.reviewStatus,
       ...(target ? { target } : {}),
     };
   }
@@ -533,7 +589,15 @@ export class CarePlanService {
   async markDone(user: AuthUser, taskId: string, body: Record<string, unknown>) {
     const { task, ctx } = await this.taskForStaff(user, taskId);
     if (task.status === 'DONE') throw new BadRequestException('Already done.');
-    const photos = await this.files.assertOwned(ctx.placement.id, body.photo_file_ids, 'PHOTO');
+    const listed = await this.files.assertOwned(ctx.placement.id, body.photo_file_ids, ['PHOTO', 'VIDEO']);
+    // Proof uploaded with task_id belongs to that task only, and counts here even if not listed.
+    const linked = await this.prisma.careFile.findMany({
+      where: { placementId: ctx.placement.id, OR: [{ id: { in: listed } }, { taskId: task.id }] },
+      select: { id: true, taskId: true },
+    });
+    const foreign = linked.filter((f) => f.taskId && f.taskId !== task.id).map((f) => f.id);
+    if (foreign.length) throw new BadRequestException(`These files are proof of another task: ${foreign.join(', ')}`);
+    const photos = [...new Set([...listed, ...linked.filter((f) => f.taskId === task.id).map((f) => f.id)])];
 
     let value: Record<string, unknown> | null = null;
     let outOfRange = false;
@@ -577,6 +641,7 @@ export class CarePlanService {
         outOfRange,
         notes: String(body.notes ?? '').trim() || null,
         photoFileIds: photos as Prisma.InputJsonValue,
+        submittedAt: new Date(),
         updatedAt: new Date(),
       },
     });

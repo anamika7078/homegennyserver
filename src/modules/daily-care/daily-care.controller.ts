@@ -11,11 +11,12 @@ import { sendStoredFile } from '../../common/storage/send-file.util';
 import { CarePlanService } from './care-plan.service';
 import { CookService } from './cook.service';
 import { InstructionsService } from './instructions.service';
-import { CareFilesService } from './care-files.service';
+import { CareFilesService, ProofFields } from './care-files.service';
 import { ClientUpdatesService } from './client-updates.service';
 import { MenuCatalogService } from './menu-catalog.service';
 import { CheckinsService } from './checkins.service';
 import { CareSettingsService } from './care-settings.service';
+import { ProofService } from './proof.service';
 
 type Req = { user: AuthUser };
 const ALL = [UserRole.CLIENT, UserRole.STAFF, UserRole.RM, UserRole.BM, UserRole.ADMIN];
@@ -36,7 +37,16 @@ export class PlacementCareController {
     private readonly cook: CookService,
     private readonly instructions: InstructionsService,
     private readonly updates: ClientUpdatesService,
+    private readonly proof: ProofService,
   ) {}
+
+  @Get('gallery')
+  @ApiOperation({ summary: 'Proof photos and videos by day (IST), grouped by task — client (last care.client_gallery_days), RM/BM/Admin (any date). Max 31 days.' })
+  @ApiQuery({ name: 'from', required: false, example: '2026-12-01' })
+  @ApiQuery({ name: 'to', required: false, example: '2026-12-08' })
+  gallery(@Req() req: Req, @Param('pid') pid: string, @Query() q: { from?: string; to?: string }) {
+    return this.proof.gallery(req.user, pid, q);
+  }
 
   @Get('plan')
   @ApiOperation({ summary: 'Active care plan + version history + staff_acknowledged_at (caretaker placements)' })
@@ -140,12 +150,35 @@ export class CareFilesController {
   constructor(private readonly files: CareFilesService) {}
 
   @Post()
-  @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } }))
+  @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } }))
   @ApiConsumes('multipart/form-data')
-  @ApiOperation({ summary: 'Upload. kind: PHOTO (jpg/png/webp ≤5MB), PRESCRIPTION (client; +pdf ≤10MB), VOICE (mp3/m4a/aac/ogg/webm/wav ≤5MB)' })
-  @ApiBody({ schema: { type: 'object', required: ['placement_id', 'kind', 'file'], properties: { placement_id: { type: 'string' }, kind: { type: 'string', enum: ['PHOTO', 'PRESCRIPTION', 'VOICE'] }, file: { type: 'string', format: 'binary' } } } })
-  upload(@Req() req: Req, @Body() body: { placement_id?: string; kind?: string }, @UploadedFile() file?: Express.Multer.File) {
-    return this.files.upload(req.user, String(body.placement_id ?? ''), String(body.kind ?? ''), file);
+  @ApiOperation({
+    summary:
+      'Upload. kind: PHOTO (jpg/png/webp ≤5MB), PRESCRIPTION (client or RM; +pdf ≤10MB), VOICE (mp3/m4a/aac/ogg/webm/wav ≤5MB). ' +
+      'With task_id it is proof of that task (staff only): PHOTO = JPEG ≤2MB or VIDEO = MP4 ≤20MB, plus tag, captured_at (ISO), lat, lng, device_meta (JSON). ' +
+      'Rejected if captured_at is more than care.clock_skew_max_min from server time, or before the task window opens; ' +
+      'flagged OUTSIDE_WINDOW after it closes, GPS_MISMATCH when farther than care.gps_radius_m from the client home or without GPS.',
+  })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['placement_id', 'kind', 'file'],
+      properties: {
+        placement_id: { type: 'string' },
+        kind: { type: 'string', enum: ['PHOTO', 'PRESCRIPTION', 'VOICE', 'VIDEO'] },
+        file: { type: 'string', format: 'binary' },
+        task_id: { type: 'string', description: 'Proof of this care task' },
+        tag: { type: 'string', enum: ['MEDICINE', 'PATIENT', 'MEAL_BEFORE', 'MEAL_AFTER', 'READING', 'SETUP', 'MOBILITY', 'NIGHT', 'CHECKIN'] },
+        captured_at: { type: 'string', example: '2026-12-09T08:02:10+05:30' },
+        lat: { type: 'number' },
+        lng: { type: 'number' },
+        device_meta: { type: 'string', description: 'JSON object: raw EXIF / device info' },
+      },
+    },
+  })
+  upload(@Req() req: Req, @Body() body: ProofFields & { placement_id?: string; kind?: string }, @UploadedFile() file?: Express.Multer.File) {
+    const { placement_id, kind, ...proof } = body;
+    return this.files.upload(req.user, String(placement_id ?? ''), String(kind ?? ''), file, proof);
   }
 
   @Get(':id')
