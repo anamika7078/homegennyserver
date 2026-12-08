@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { RightToRefuseModule } from '../right-to-refuse/right-to-refuse.module';
+import { PushModule } from '../push/push.module';
 import { CareAccessService } from './care-access.service';
 import { CareFilesService } from './care-files.service';
 import { CarePlanService } from './care-plan.service';
@@ -24,7 +25,7 @@ import {
 
 /** Phases C–E of docs/CLIENT_REQUESTS_AND_DAILY_CARE_PLAN.md, and CARE_PROOF_PLAN.md. */
 @Module({
-  imports: [RightToRefuseModule],
+  imports: [RightToRefuseModule, PushModule],
   controllers: [AdminCareSettingsController, PlacementCareController, CareFilesController, ClientCareController, StaffCareController, RmCareController, DishesController, RmCheckinsController],
   providers: [CareAccessService, CareFilesService, CarePlanService, CookService, InstructionsService, ClientUpdatesService, MenuCatalogService, CheckinsService, CareSettingsService, CareEventsService, ProofService],
   exports: [CareAccessService, CookService, CarePlanService, CareSettingsService, CareEventsService, ProofService],

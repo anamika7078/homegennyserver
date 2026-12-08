@@ -11,6 +11,20 @@
  *       sha256 + device_meta stored, staff-only, IDOR; done takes the task's
  *       own proof and refuses another task's; plan change keeps a task with
  *       proof; RM prescription; date-wise gallery (client 90 days, RM any)
+ *   C2  medicine calendar: DAILY / ALTERNATE / WEEKLY on the right days and
+ *       validated; the RM edits the plan (new version, role RM, client told),
+ *       the caretaker cannot; device tokens; the running server's minute cron
+ *       marks a dose MISSED at +30 (not at +29) with flag + review, tells RM
+ *       and client once; other types close with their window; reminders at T
+ *       and every 5 min, push-only after the first, stopped by ack; due_soon;
+ *       /rm/care/alerts. (Needs the dev server running: waits up to ~4 min.)
+ *   C3  food chart: RM writes the household food profile (validation, version,
+ *       role, family + staff told); red/amber chart; meal tasks from meal
+ *       times (moved when the times change); allergy ack per day and version
+ *       (409 on an old version); an older app's save keeps the new fields;
+ *       proof gate for meals (flag off → PARTIAL_PROOF, on → 400, both photos
+ *       → done); LATE; not-consumed needs a reason; allergy_required gates
+ *       the profile save and meal done; cook placements get the chart too
  *
  *   node scratch/_live_test_care_proof.js        (npm run test:proof)
  */
@@ -462,6 +476,335 @@ async function main() {
       check('the RM can', grOld.status === 200 && grOld.body?.total === 1, grOld.body);
       const tooLong = await req('GET', `/care/placements/${pid}/gallery?from=2026-01-01&to=2026-03-01`, { token: rmT });
       check('more than 31 days at once is refused', tooLong.status === 400, tooLong.status);
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    if (runs('C2')) {
+      console.log('\nC2 · medicine frequency');
+      const nurse = await staffWithLogin('SKILLED_CARE', 'Calendar Nurse', 5);
+      const p2 = await place(nurse.staffId, cust.customerId);
+      const nurseT = await login(db, nurse.phone, [PW]);
+      const todayIst = ist().toISOString().slice(0, 10);
+      const dayOff = (n) => new Date(Date.parse(todayIst) + n * 86_400_000).toISOString().slice(0, 10);
+      const isoToday = new Date(`${todayIst}T00:00:00Z`).getUTCDay() || 7;
+      const otherDay = (isoToday % 7) + 1;
+      const later = hhmm(Math.min(nowMin() + 120, 23 * 60 + 50));
+      const med = (name, extra = {}) => ({ name, dose: '1 tablet', times: [later], ...extra });
+      const bad1 = await req('PUT', `/care/placements/${p2}/plan`, { token: clientT, body: { medications: [med('X', { frequency: 'WEEKLY' })] } });
+      check('WEEKLY without days_of_week is refused', bad1.status === 400 && /days_of_week/.test(msg(bad1)), msg(bad1));
+      const bad2 = await req('PUT', `/care/placements/${p2}/plan`, { token: clientT, body: { medications: [med('X', { frequency: 'ALTERNATE' })] } });
+      check('ALTERNATE without start_date is refused', bad2.status === 400 && /start_date/.test(msg(bad2)), msg(bad2));
+      const bad3 = await req('PUT', `/care/placements/${p2}/plan`, { token: clientT, body: { medications: [med('X', { frequency: 'MONTHLY' })] } });
+      check('an unknown frequency is refused', bad3.status === 400, bad3.status);
+      const bad4 = await req('PUT', `/care/placements/${p2}/plan`, { token: clientT, body: { medications: [med('X', { frequency: 'WEEKLY', days_of_week: [0, 8] })] } });
+      check('days outside 1–7 are refused', bad4.status === 400, bad4.status);
+      const cal = await req('PUT', `/care/placements/${p2}/plan`, {
+        token: clientT,
+        body: {
+          medications: [
+            med('Daily-A'),
+            med('Weekly-today', { frequency: 'WEEKLY', days_of_week: [isoToday] }),
+            med('Weekly-other', { frequency: 'weekly', days_of_week: String(otherDay) }),
+            med('Alt-start-today', { frequency: 'ALTERNATE', start_date: todayIst }),
+            med('Alt-start-yesterday', { frequency: 'ALTERNATE', start_date: dayOff(-1) }),
+            med('Alt-start-2-days-ago', { frequency: 'ALTERNATE', start_date: dayOff(-2) }),
+          ],
+        },
+      });
+      check('client saves a plan with every frequency', cal.status === 200, { status: cal.status, msg: msg(cal) });
+      const stored = cal.body?.plan?.medications ?? [];
+      check('daily stores no frequency (old plans do not read as changed)', stored.find((m) => m.name === 'Daily-A') && !('frequency' in stored.find((m) => m.name === 'Daily-A')));
+      check('weekly days are stored as numbers', JSON.stringify(stored.find((m) => m.name === 'Weekly-other')?.days_of_week) === JSON.stringify([otherDay]), stored.find((m) => m.name === 'Weekly-other'));
+      const titles = ((await req('GET', `/care/placements/${p2}/day`, { token: clientT })).body?.tasks ?? []).map((t) => t.title.split(' ')[0]);
+      check("today's list: daily, weekly-today, alternate on even days only",
+        JSON.stringify(titles.sort()) === JSON.stringify(['Alt-start-2-days-ago', 'Alt-start-today', 'Daily-A', 'Weekly-today']), titles);
+
+      console.log('\nC2 · the RM edits the plan (D1)');
+      const vBefore = cal.body?.plan?.version;
+      const meds2 = stored.map((m) => (m.name === 'Daily-A' ? { ...m, frequency: 'ALTERNATE', start_date: todayIst } : m));
+      const rmEdit = await req('PUT', `/care/placements/${p2}/plan`, { token: rmT, body: { medications: meds2 } });
+      check('the RM saves the plan', rmEdit.status === 200, { status: rmEdit.status, msg: msg(rmEdit) });
+      check('…as the next version, by role RM', rmEdit.body?.plan?.version === vBefore + 1 && rmEdit.body?.plan?.created_by_role === 'RM', rmEdit.body?.plan && { v: rmEdit.body.plan.version, role: rmEdit.body.plan.created_by_role });
+      const vrow = rmEdit.body?.versions?.[0];
+      check('the versions list names the editor', vrow?.created_by_role === 'RM' && !!vrow?.created_by_name, vrow);
+      check('the change text says "every other day"', (rmEdit.body?.plan?.changes ?? []).some((c) => /every other day/.test(c.text)), rmEdit.body?.plan?.changes);
+      const told = (await db.query(
+        `SELECT user_id, title FROM notifications WHERE template = 'CARE_PLAN_UPDATED' AND payload->>'placement_id' = $1 AND payload->>'by_role' = 'RM'`, [p2],
+      )).rows;
+      check('the client and the caretaker are both told', told.some((n) => n.user_id === cust.portalUserId) && told.some((n) => n.user_id === nurse.userId), told);
+      const staffEdit = await req('PUT', `/care/placements/${p2}/plan`, { token: nurseT, body: { medications: meds2 } });
+      check('the caretaker cannot write the plan (400)', staffEdit.status === 400, staffEdit.status);
+      const bmLike = await req('PUT', `/care/placements/${p2}/plan`, { token: adminT, body: { medications: meds2, dos: 'Admin note' } });
+      check('Admin can too', bmLike.status === 200 && bmLike.body?.plan?.created_by_role === 'ADMIN', bmLike.body?.plan?.created_by_role);
+
+      console.log('\nC2 · device tokens');
+      const tok = `fcm-test-${tag}-${'x'.repeat(40)}`;
+      const reg = await req('POST', '/me/device-token', { token: nurseT, body: { token: tok, platform: 'android', app_version: '2.0.0' } });
+      check('the caretaker registers a token', (reg.status === 201 || reg.status === 200) && reg.body?.platform === 'ANDROID', { status: reg.status, body: reg.body, msg: msg(reg) });
+      check('…and is told whether push is on', typeof reg.body?.push_enabled === 'boolean', reg.body);
+      const shortTok = await req('POST', '/me/device-token', { token: nurseT, body: { token: 'abc' } });
+      check('a junk token is refused', shortTok.status === 400, shortTok.status);
+      const moved = await req('POST', '/me/device-token', { token: clientT, body: { token: tok, platform: 'IOS' } });
+      const owner = (await db.query(`SELECT user_id, platform, revoked_at FROM device_tokens WHERE token = $1`, [tok])).rows[0];
+      check('the same install logging in as someone else moves the token', (moved.status === 201 || moved.status === 200) && owner?.user_id === cust.portalUserId && owner?.platform === 'IOS', owner);
+      const unreg = await req('DELETE', '/me/device-token', { token: clientT, body: { token: tok } });
+      const after = (await db.query(`SELECT revoked_at FROM device_tokens WHERE token = $1`, [tok])).rows[0];
+      check('logout revokes it', unreg.status === 200 && unreg.body?.removed === 1 && !!after?.revoked_at, { status: unreg.status, body: unreg.body });
+      await db.query(`DELETE FROM device_tokens WHERE token = $1`, [tok]);
+      const noAuth = await req('POST', '/me/device-token', { body: { token: tok } });
+      check('not logged in → 401', noAuth.status === 401, noAuth.status);
+
+      console.log('\nC2 · missed + reminders (the running server cron; up to ~4 min)');
+      const planId = (await db.query(`SELECT id FROM care_plans WHERE placement_id = $1 AND status = 'ACTIVE'`, [p2])).rows[0].id;
+      /** IST date + HH:MM of `min` minutes ago (can be yesterday). */
+      const agoSlot = (min) => {
+        const d = new Date(Date.now() + 330 * 60_000 - min * 60_000);
+        return { date: d.toISOString().slice(0, 10), time: d.toISOString().slice(11, 16) };
+      };
+      async function insertTask(type, title, slot, extra = {}) {
+        const { rows: [t] } = await db.query(
+          `INSERT INTO care_tasks (placement_id, plan_id, task_date, source_type, source_id, title, scheduled_time, window_end)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+          [p2, planId, slot.date, type, `test-${type}-${Math.random().toString(36).slice(2, 10)}`, title, slot.time, extra.windowEnd ?? null],
+        );
+        return t.id;
+      }
+      async function waitFor(label, fn, ms = 80_000) {
+        const t0 = Date.now();
+        for (;;) {
+          const v = await fn();
+          if (v) return v;
+          if (Date.now() - t0 > ms) return null;
+          await new Promise((r) => setTimeout(r, 3000));
+        }
+      }
+      const at31 = await insertTask('MEDICATION', 'Test dose 31', agoSlot(31));
+      const at25 = await insertTask('MEDICATION', 'Test dose 25', agoSlot(25) /* missed at +30: still open during the wait */);
+      const actClosed = await insertTask('ACTIVITY', 'Test walk', agoSlot(40), { windowEnd: new Date(Date.now() - 5 * 60_000) });
+      const vitClosed = await insertTask('VITAL', 'Test sugar', agoSlot(50), { windowEnd: new Date(Date.now() - 5 * 60_000) });
+      const dueNow = await insertTask('MEDICATION', 'Test reminder dose', agoSlot(0));
+      const soon = new Date(Date.now() + 330 * 60_000 + 10 * 60_000);
+      const far = new Date(Date.now() + 330 * 60_000 + 40 * 60_000);
+      const sameDay = (d) => d.toISOString().slice(0, 10) === todayIst;
+
+      const m31 = await waitFor('missed', async () => {
+        const r = (await db.query(`SELECT status, flags, review_status, notified_at FROM care_tasks WHERE id = $1`, [at31])).rows[0];
+        return r?.status === 'MISSED' && r.notified_at ? r : null;
+      });
+      check('a dose 31 min late is MISSED by the cron and notified', !!m31, m31);
+      check('…with the MISSED flag and an RM review pending', m31 && (m31.flags ?? []).includes('MISSED') && m31.review_status === 'PENDING', m31);
+      const s25 = (await db.query(`SELECT status FROM care_tasks WHERE id = $1`, [at25])).rows[0];
+      check('a dose 25-27 min late is still open (missed only after +30)', s25.status === 'PENDING', s25);
+      const ev31 = (await db.query(`SELECT event, payload FROM care_task_events WHERE task_id = $1 ORDER BY at`, [at31])).rows;
+      check('…with a MISSED event (grace 30)', ev31.some((e) => e.event === 'MISSED' && e.payload?.grace_min === 30), ev31);
+      const n31 = (await db.query(`SELECT user_id FROM notifications WHERE template = 'CARE_DOSE_MISSED' AND payload->>'task_id' = $1`, [at31])).rows.map((r) => r.user_id);
+      check('RM and client told exactly once each', n31.length === 2 && n31.includes(rm.id) && n31.includes(cust.portalUserId), n31);
+      const act = (await db.query(`SELECT status FROM care_tasks WHERE id = $1`, [actClosed])).rows[0];
+      const nAct = (await db.query(`SELECT user_id FROM notifications WHERE template = 'CARE_TASK_MISSED' AND payload->>'task_id' = $1`, [actClosed])).rows.map((r) => r.user_id);
+      check('an activity is missed when its window closes; only the RM is told', act.status === 'MISSED' && nAct.length === 1 && nAct[0] === rm.id, { act, nAct });
+      const nVit = (await db.query(`SELECT user_id FROM notifications WHERE template = 'CARE_TASK_MISSED' AND payload->>'task_id' = $1`, [vitClosed])).rows.map((r) => r.user_id);
+      check('a missed vital tells the client too (alert_client)', nVit.length === 2 && nVit.includes(cust.portalUserId), nVit);
+
+      const al = await req('GET', '/rm/care/alerts', { token: rmT });
+      check('/rm/care/alerts lists the missed dose', al.status === 200 && (al.body?.items ?? []).some((i) => i.task_id === at31 && i.staff_name === 'Calendar Nurse'), { status: al.status, n: al.body?.count });
+      check('…but not the missed activity', !(al.body?.items ?? []).some((i) => i.task_id === actClosed));
+      const alC = await req('GET', '/rm/care/alerts', { token: clientT });
+      check('a client cannot open the alerts (403)', alC.status === 403, alC.status);
+
+      const r1 = await waitFor('reminder 1', async () => {
+        const r = (await db.query(`SELECT reminder_count, last_reminded_at FROM care_tasks WHERE id = $1`, [dueNow])).rows[0];
+        return r?.reminder_count >= 1 ? r : null;
+      });
+      check('a dose due now is reminded by the cron', r1?.reminder_count === 1, r1);
+      const inApp1 = Number((await db.query(`SELECT count(*) FROM notifications WHERE template = 'CARE_TASK_REMINDER' AND payload->>'task_id' = $1 AND user_id = $2`, [dueNow, nurse.userId])).rows[0].count);
+      check('…the first reminder is an in-app notification to the caretaker', inApp1 === 1, inApp1);
+      await db.query(`UPDATE care_tasks SET last_reminded_at = NOW() - interval '5 minutes' WHERE id = $1`, [dueNow]);
+      const r2 = await waitFor('reminder 2', async () => {
+        const r = (await db.query(`SELECT reminder_count FROM care_tasks WHERE id = $1`, [dueNow])).rows[0];
+        return r?.reminder_count >= 2 ? r : null;
+      });
+      check('5 min later, a second reminder', r2?.reminder_count === 2, r2);
+      const inApp2 = Number((await db.query(`SELECT count(*) FROM notifications WHERE template = 'CARE_TASK_REMINDER' AND payload->>'task_id' = $1`, [dueNow])).rows[0].count);
+      check('…push only (no second in-app row)', inApp2 === 1, inApp2);
+      const reminded = (await db.query(`SELECT payload FROM care_task_events WHERE task_id = $1 AND event = 'REMINDED' ORDER BY at`, [dueNow])).rows.map((r) => r.payload?.channel);
+      check('…each with a REMINDED event', JSON.stringify(reminded) === JSON.stringify(['IN_APP+PUSH', 'PUSH']), reminded);
+
+      const ackC = await req('POST', `/staff/care/tasks/${dueNow}/ack`, { token: clientT });
+      check('a client cannot ack (403)', ackC.status === 403, ackC.status);
+      const ack = await req('POST', `/staff/care/tasks/${dueNow}/ack`, { token: nurseT });
+      check('the caretaker acks the reminder', (ack.status === 201 || ack.status === 200) && !!ack.body?.acknowledged_at && ack.body?.reminder_count === 2, { status: ack.status, msg: msg(ack), b: ack.body });
+      const ackEv = (await db.query(`SELECT count(*) FROM care_task_events WHERE task_id = $1 AND event = 'ACKED'`, [dueNow])).rows[0].count;
+      check('…with an ACKED event', ackEv === '1', ackEv);
+      const ackAgain = await req('POST', `/staff/care/tasks/${dueNow}/ack`, { token: nurseT });
+      check('acking twice is harmless', (ackAgain.status === 201 || ackAgain.status === 200), ackAgain.status);
+      const ackMissed = await req('POST', `/staff/care/tasks/${at31}/ack`, { token: nurseT });
+      check('a missed task cannot be acked', ackMissed.status === 400, ackMissed.status);
+      await db.query(`UPDATE care_tasks SET last_reminded_at = NOW() - interval '6 minutes' WHERE id = $1`, [dueNow]);
+      await new Promise((r) => setTimeout(r, 65_000));
+      const r3 = (await db.query(`SELECT reminder_count FROM care_tasks WHERE id = $1`, [dueNow])).rows[0];
+      check('after the ack, no more reminders', r3.reminder_count === 2, r3);
+
+      if (sameDay(soon) && sameDay(far)) {
+        const tSoon = await insertTask('VITAL', 'Test soon', { date: todayIst, time: soon.toISOString().slice(11, 16) });
+        const tFar = await insertTask('VITAL', 'Test later', { date: todayIst, time: far.toISOString().slice(11, 16) });
+        const dd = (await req('GET', `/care/placements/${p2}/day`, { token: nurseT })).body?.tasks ?? [];
+        check('due_soon is true 10 min before', dd.find((t) => t.id === tSoon)?.due_soon === true, dd.find((t) => t.id === tSoon));
+        check('…and false 40 min before', dd.find((t) => t.id === tFar)?.due_soon === false);
+      } else { console.log('  SKIP  due_soon (too close to midnight IST)'); }
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    if (runs('C3')) {
+      console.log('\nC3 · the RM writes the food profile');
+      // Earlier sections may leave proof_required on until the end; C3 starts with both flags off.
+      const c3Start = (await req('GET', '/admin/care-settings', { token: adminT })).body;
+      const c3Was = Object.fromEntries(['proof_required', 'allergy_required'].map((k) => [k, (c3Start?.settings ?? []).find((x) => x.key === k)?.value ?? false]));
+      await req('PUT', '/admin/care-settings', { token: adminT, body: { proof_required: false, allergy_required: false } });
+      const fcust = await createCustomer(db, 'Fd');
+      made.customers.push(fcust);
+      const fclientT = await login(db, fcust.phone, [fcust.password]);
+      const carer = await staffWithLogin('SKILLED_CARE', 'Food Nurse', 6);
+      const cook = await staffWithLogin('COOK', 'Food Cook', 7);
+      const p3 = await place(carer.staffId, fcust.customerId);
+      const pc = await place(cook.staffId, fcust.customerId);
+      const carerT = await login(db, carer.phone, [PW]);
+      const cookT = await login(db, cook.phone, [PW]);
+      const todayIst = ist().toISOString().slice(0, 10);
+      const m = nowMin();
+      const lunchAt = hhmm(Math.min(m + 180, 23 * 60 + 40));
+      const dinnerAt = hhmm(Math.min(m + 200, 23 * 60 + 50));
+      const fpPath = `/rm/care/clients/${fcust.customerId}/food-profile`;
+      const base = {
+        diet_type: 'VEG', allergies: ['Peanuts'], intolerances: ['Lactose'], food_med_interactions: ['No grapefruit (BP medicine)'],
+        restricted: ['Sugar'], health_conditions: ['DIABETIC'], texture: 'SOFT', medical_diet_notes: 'Diabetic diet',
+        meal_times: { LUNCH: lunchAt, DINNER: dinnerAt },
+      };
+      const both = await req('PUT', fpPath, { token: rmT, body: { ...base, no_known_allergies: true } });
+      check('allergies and "no known allergies" together are refused', both.status === 400, msg(both));
+      const badTex = await req('PUT', fpPath, { token: rmT, body: { ...base, texture: 'CRUNCHY' } });
+      check('an unknown texture is refused', badTex.status === 400, badTex.status);
+      const notMine = await req('PUT', fpPath, { token: fclientT, body: base });
+      check('a client cannot use the RM route (403)', notMine.status === 403, notMine.status);
+      const fp1 = await req('PUT', fpPath, { token: rmT, body: base });
+      check('the RM saves the profile', fp1.status === 200 && fp1.body?.profile?.version === 1 && fp1.body?.profile?.updated_by_role === 'RM', { status: fp1.status, msg: msg(fp1), p: fp1.body?.profile });
+      const red = (fp1.body?.food_chart?.red ?? []).map((r) => `${r.label}:${r.item}`);
+      const amber = (fp1.body?.food_chart?.amber ?? []).map((r) => r.label);
+      check('red: allergy, intolerance, medicine interaction', red.length === 3 && red.includes('Allergy:Peanuts'), red);
+      check('amber: restricted + the diabetic clash words', amber.includes('Restricted') && amber.includes('Diabetic'), amber);
+      check('allergies count as declared (with a time)', fp1.body?.food_chart?.allergies_declared === true && !!fp1.body?.profile?.allergies_declared_at);
+      const toldFp = (await db.query(`SELECT user_id FROM notifications WHERE template = 'FOOD_PROFILE_UPDATED' AND payload->>'food_profile_id' = $1`, [fp1.body?.profile?.id])).rows.map((r) => r.user_id);
+      check('family, caretaker and cook are told', [fcust.portalUserId, carer.userId, cook.userId].every((u) => toldFp.includes(u)), toldFp);
+
+      console.log('\nC3 · meal tasks and the food chart for staff');
+      const plan3 = await req('PUT', `/care/placements/${p3}/plan`, { token: fclientT, body: { activities: [{ type: 'WALK', times: [hhmm(Math.min(m + 150, 23 * 60 + 30))] }] } });
+      check('the family writes a care plan', plan3.status === 200, msg(plan3));
+      let day = (await req('GET', `/care/placements/${p3}/day`, { token: rmT })).body;
+      const meals = (day?.tasks ?? []).filter((t) => t.type === 'MEAL');
+      check('a meal task per meal time', meals.length === 2 && meals.some((t) => t.time === lunchAt && /^Lunch/.test(t.title)), meals.map((t) => `${t.time} ${t.title}`));
+      check('…asking for before and after photos', JSON.stringify(meals[0]?.proof?.required) === JSON.stringify(['MEAL_BEFORE', 'MEAL_AFTER']), meals[0]?.proof);
+      const pf = await req('GET', `/care/placements/${p3}/food-profile`, { token: carerT });
+      check('the caretaker reads the food chart through the placement', pf.status === 200 && pf.body?.series === 'SKILLED_CARE' && pf.body?.allergy_ack_today === false, { status: pf.status, msg: msg(pf) });
+      let mine = (await req('GET', '/staff/care/today', { token: carerT })).body?.placements?.find((x) => x.placement_id === p3);
+      check("today's list carries the chart and asks for the ack", mine?.allergy_ack_required === true && (mine?.food_chart?.red ?? []).length === 3, mine && { a: mine.allergy_ack_required, fc: mine.food_chart });
+      const oldAck = await req('POST', '/staff/care/allergy-ack', { token: carerT, body: { placement_id: p3, profile_version: 0 } });
+      check('an old version cannot be acknowledged (409)', oldAck.status === 409, oldAck.status);
+      const ack1 = await req('POST', '/staff/care/allergy-ack', { token: carerT, body: { placement_id: p3, profile_version: 1 } });
+      check('the caretaker acknowledges v1', (ack1.status === 201 || ack1.status === 200) && ack1.body?.acknowledged === true, { status: ack1.status, msg: msg(ack1) });
+      mine = (await req('GET', '/staff/care/today', { token: carerT })).body?.placements?.find((x) => x.placement_id === p3);
+      check('…and is not asked again today', mine?.allergy_ack_required === false, mine?.allergy_ack_required);
+      const cookDay = (await req('GET', '/staff/care/cook/today', { token: cookT })).body?.placements?.find((x) => x.placement_id === pc);
+      check('the cook gets the same chart and ack request', cookDay?.allergy_ack_required === true && (cookDay?.food_chart?.amber ?? []).length === 2, cookDay && { a: cookDay.allergy_ack_required });
+      const cookFp = await req('GET', `/care/placements/${pc}/food-profile`, { token: rmT });
+      check('the cook placement reads as COOK', cookFp.body?.series === 'COOK', cookFp.body?.series);
+
+      console.log('\nC3 · an older app saving the profile');
+      const oldApp = await req('PUT', '/client/food-profile', { token: fclientT, body: { diet_type: 'VEG', allergies: ['Peanuts', 'Shrimp'], health_conditions: ['DIABETIC'], meal_times: { LUNCH: lunchAt, DINNER: dinnerAt } } });
+      check('the family adds an allergy from an app that knows no new fields', oldApp.status === 200 && oldApp.body?.profile?.version === 2, { status: oldApp.status, msg: msg(oldApp) });
+      check('…texture, intolerances, interactions, restricted, medical notes are kept',
+        oldApp.body?.profile?.texture === 'SOFT' && oldApp.body?.profile?.intolerances?.[0] === 'Lactose' && oldApp.body?.profile?.restricted?.[0] === 'Sugar' && oldApp.body?.profile?.medical_diet_notes === 'Diabetic diet', oldApp.body?.profile);
+      mine = (await req('GET', '/staff/care/today', { token: carerT })).body?.placements?.find((x) => x.placement_id === p3);
+      check('the allergy change asks the caretaker to acknowledge again the same day', mine?.allergy_ack_required === true, mine?.allergy_ack_required);
+
+      console.log('\nC3 · meal times move the meal tasks');
+      const lunchTask = meals.find((t) => t.time === lunchAt);
+      const newLunch = hhmm(Math.min(m + 190, 23 * 60 + 45));
+      const moved = await req('PUT', fpPath, { token: rmT, body: { ...base, allergies: ['Peanuts', 'Shrimp'], meal_times: { LUNCH: newLunch, DINNER: dinnerAt } } });
+      check('the RM moves lunch', moved.status === 200 && moved.body?.profile?.version === 3, { status: moved.status, msg: msg(moved) });
+      day = (await req('GET', `/care/placements/${p3}/day`, { token: rmT })).body;
+      const lunches = (day?.tasks ?? []).filter((t) => t.type === 'MEAL' && t.item_id === 'LUNCH');
+      check('the old lunch task is replaced by one at the new time', lunches.length === 1 && lunches[0].time === newLunch, lunches.map((t) => t.time));
+      const rem = (await db.query(`SELECT payload FROM care_task_events WHERE task_id = $1 AND event = 'REMOVED'`, [lunchTask?.id])).rows[0];
+      check('…with a REMOVED event (food profile changed)', rem?.payload?.reason === 'FOOD_PROFILE_CHANGED', rem);
+      await req('POST', '/staff/care/allergy-ack', { token: carerT, body: { placement_id: p3, profile_version: 3 } });
+
+      console.log('\nC3 · meal proof, consumption, LATE');
+      const planId3 = (await db.query(`SELECT id FROM care_plans WHERE placement_id = $1 AND status = 'ACTIVE'`, [p3])).rows[0].id;
+      const nowHm = ist().toISOString().slice(11, 16);
+      async function mealTask(meal, extra = {}) {
+        const { rows: [t] } = await db.query(
+          `INSERT INTO care_tasks (placement_id, plan_id, task_date, source_type, source_id, title, scheduled_time, window_start, window_end)
+           VALUES ($1, $2, $3, 'MEAL', $4, $5, $6, $7, $8) RETURNING id`,
+          [p3, planId3, todayIst, meal, `${meal} test`, extra.time ?? nowHm, extra.ws ?? new Date(Date.now() - 45 * 60_000), extra.we ?? new Date(Date.now() + 45 * 60_000)],
+        );
+        return t.id;
+      }
+      const proofUp = (task, tg) => upload(carerT, p3, 'PHOTO', JPEG, 'image/jpeg', `${tg}.jpg`, { task_id: task, tag: tg, captured_at: new Date().toISOString() });
+      const snack = await mealTask('SNACKS');
+      const before = await proofUp(snack, 'MEAL_BEFORE');
+      check('the before photo uploads', before.status === 201 || before.status === 200, { status: before.status, msg: msg(before) });
+      const badCons = await req('POST', `/staff/care/tasks/${snack}/done`, { token: carerT, body: { consumption: 'HALF' } });
+      check('an unknown consumption is refused', badCons.status === 400, badCons.status);
+      const partial = await req('POST', `/staff/care/tasks/${snack}/done`, { token: carerT, body: { consumption: 'PARTIAL' } });
+      check('flag off: done with only the before photo', (partial.status === 201 || partial.status === 200) && partial.body?.consumption === 'PARTIAL', { status: partial.status, msg: msg(partial) });
+      check('…flagged PARTIAL_PROOF, missing MEAL_AFTER, sent to review', (partial.body?.flags ?? []).includes('PARTIAL_PROOF') && partial.body?.review_status === 'PENDING' && JSON.stringify(partial.body?.proof?.missing) === '["MEAL_AFTER"]', partial.body && { f: partial.body.flags, r: partial.body.review_status, p: partial.body.proof });
+      const oldStyle = await mealTask('BREAKFAST');
+      const plainDone = await req('POST', `/staff/care/tasks/${oldStyle}/done`, { token: carerT, body: {} });
+      check('a tick with no proof at all (old app): PARTIAL_PROOF but not in review', (plainDone.body?.flags ?? []).includes('PARTIAL_PROOF') && plainDone.body?.review_status === 'NONE', plainDone.body && { f: plainDone.body.flags, r: plainDone.body.review_status });
+      const lateT = await mealTask('DINNER', { time: hhmm(Math.max(m - 70, 0)), ws: new Date(Date.now() - 120 * 60_000), we: new Date(Date.now() - 60_000) });
+      const lateDone = await req('POST', `/staff/care/tasks/${lateT}/done`, { token: carerT, body: {} });
+      check('done after the window → LATE', (lateDone.body?.flags ?? []).includes('LATE'), lateDone.body?.flags);
+
+      const noReason = await req('POST', `/staff/care/tasks/${lunches[0]?.id}/not-consumed`, { token: carerT, body: {} });
+      check('not eaten needs a reason', noReason.status === 400, noReason.status);
+      const otherNoNote = await req('POST', `/staff/care/tasks/${lunches[0]?.id}/not-consumed`, { token: carerT, body: { reason: 'OTHER' } });
+      check('…and OTHER needs notes', otherNoNote.status === 400, otherNoNote.status);
+      const walkTask = (day?.tasks ?? []).find((t) => t.type === 'ACTIVITY');
+      const notMeal = await req('POST', `/staff/care/tasks/${walkTask?.id}/not-consumed`, { token: carerT, body: { reason: 'REFUSED' } });
+      check('only a meal can be "not eaten"', notMeal.status === 400, notMeal.status);
+      const refused = await req('POST', `/staff/care/tasks/${lunches[0]?.id}/not-consumed`, { token: carerT, body: { reason: 'refused', notes: 'Said he was full' } });
+      check('REFUSED is saved: done, not consumed, no photos needed', (refused.status === 201 || refused.status === 200) && refused.body?.status === 'DONE' && refused.body?.consumption === 'NOT_CONSUMED' && refused.body?.not_consumed_reason === 'REFUSED' && !(refused.body?.flags ?? []).includes('PARTIAL_PROOF'), refused.body && { s: refused.body.status, c: refused.body.consumption, f: refused.body.flags });
+      const toldNc = (await db.query(`SELECT user_id FROM notifications WHERE template = 'CARE_MEAL_NOT_CONSUMED' AND payload->>'task_id' = $1`, [lunches[0]?.id])).rows.map((r) => r.user_id);
+      check('…and the family is told', toldNc.length === 1 && toldNc[0] === fcust.portalUserId, toldNc);
+
+      console.log('\nC3 · the two flags on');
+      try {
+        const on = await req('PUT', '/admin/care-settings', { token: adminT, body: { proof_required: true, allergy_required: true } });
+        check('Admin switches both flags on', on.status === 200, { status: on.status, msg: msg(on) });
+        const noAllergy = await req('PUT', '/client/food-profile', { token: fclientT, body: { diet_type: 'VEG', allergies: [] } });
+        check('allergy_required: a profile without allergies or "none" is refused', noAllergy.status === 400 && /allerg/i.test(msg(noAllergy)), msg(noAllergy));
+        const nka = await req('PUT', fpPath, { token: rmT, body: { ...base, allergies: [], no_known_allergies: true, meal_times: { LUNCH: newLunch, DINNER: dinnerAt } } });
+        check('…"No known allergies" is accepted (v4)', nka.status === 200 && nka.body?.profile?.version === 4 && nka.body?.food_chart?.allergies_declared === true, { status: nka.status, msg: msg(nka) });
+        const gateT = await mealTask('SNACKS', { time: hhmm(Math.max(m - 1, 0)) });
+        const noAck = await req('POST', `/staff/care/tasks/${gateT}/done`, { token: carerT, body: {} });
+        check('meal done without acknowledging v4 today → 400', noAck.status === 400 && /acknowledge/i.test(msg(noAck)), msg(noAck));
+        await req('POST', '/staff/care/allergy-ack', { token: carerT, body: { placement_id: p3, profile_version: 4 } });
+        const noProof = await req('POST', `/staff/care/tasks/${gateT}/done`, { token: carerT, body: {} });
+        check('proof_required: no photos → 400 naming both', noProof.status === 400 && /meal before/.test(msg(noProof)) && /meal after/.test(msg(noProof)), msg(noProof));
+        await proofUp(gateT, 'MEAL_BEFORE');
+        const half = await req('POST', `/staff/care/tasks/${gateT}/done`, { token: carerT, body: {} });
+        check('…one photo → still 400, naming the after photo', half.status === 400 && /meal after/.test(msg(half)) && !/meal before/.test(msg(half)), msg(half));
+        await proofUp(gateT, 'MEAL_AFTER');
+        const full = await req('POST', `/staff/care/tasks/${gateT}/done`, { token: carerT, body: { consumption: 'FULL' } });
+        check('…both photos → done, no PARTIAL_PROOF', (full.status === 201 || full.status === 200) && !(full.body?.flags ?? []).includes('PARTIAL_PROOF') && full.body?.proof?.missing?.length === 0, { status: full.status, msg: msg(full), f: full.body?.flags });
+        const cookNoAck = await req('POST', '/staff/care/cook/meals', { token: cookT, body: { placement_id: pc, meal: 'LUNCH', dishes: ['Dal'] } });
+        check("the cook can't log a meal without acknowledging today's chart", cookNoAck.status === 400 && /acknowledge/i.test(msg(cookNoAck)), { status: cookNoAck.status, msg: msg(cookNoAck) });
+        await req('POST', '/staff/care/allergy-ack', { token: cookT, body: { placement_id: pc, profile_version: 4 } });
+        const cookOk = await req('POST', '/staff/care/cook/meals', { token: cookT, body: { placement_id: pc, meal: 'LUNCH', dishes: ['Dal'] } });
+        check('…after the ack, the meal is logged', cookOk.status === 201 || cookOk.status === 200, { status: cookOk.status, msg: msg(cookOk) });
+      } finally {
+        const back = await req('PUT', '/admin/care-settings', { token: adminT, body: c3Was });
+        check('both flags put back', back.status === 200, back.status);
+      }
     }
   } finally {
     // Put the settings back as they were (the log keeps the trail).

@@ -55,13 +55,17 @@ export class PlacementCareController {
   }
 
   @Put('plan')
-  @ApiOperation({ summary: 'Client: write the care plan. Every save is a new version; the staff is notified with what changed.' })
+  @ApiOperation({ summary: 'Client or RM/BM/Admin: write the care plan. Every save is a new version; the staff is notified with what changed (and the client, when the RM side edited). Medicines: frequency DAILY | ALTERNATE (needs start_date) | WEEKLY (needs days_of_week, 1 = Mon … 7 = Sun).' })
   @ApiBody({
     schema: {
       type: 'object',
       example: {
         patient: { name: 'Ramesh Kumar', age: 78, conditions: ['Diabetes'], allergies: ['Penicillin'], mobility: 'ASSISTED', doctor_name: 'Dr Mehta', doctor_phone: '9811111111' },
-        medications: [{ name: 'Metformin', dose: '500', unit: 'mg', route: 'ORAL', times: ['08:00', '20:00'], food_relation: 'AFTER', prescription_file_id: null }],
+        medications: [
+          { name: 'Metformin', dose: '500', unit: 'mg', route: 'ORAL', times: ['08:00', '20:00'], food_relation: 'AFTER', prescription_file_id: null },
+          { name: 'Vitamin D3', dose: '1 sachet', times: ['09:00'], frequency: 'WEEKLY', days_of_week: [7] },
+          { name: 'Iron', dose: '1 tablet', times: ['14:00'], frequency: 'ALTERNATE', start_date: '2026-12-10' },
+        ],
         vitals: [{ type: 'BP', times: ['08:00'] }, { type: 'SUGAR_FASTING', times: ['07:30'], min: 70, max: 130 }],
         activities: [{ type: 'WALK', title: 'Evening walk', times: ['17:30'], duration_min: 20 }],
         diet_notes: 'Low salt, no sugar', dos: 'Help him stand slowly', donts: 'No sweets',
@@ -86,7 +90,7 @@ export class PlacementCareController {
   }
 
   @Get('food-profile')
-  @ApiOperation({ summary: "The household's food profile, read through a cook placement" })
+  @ApiOperation({ summary: "The household's food profile + food chart (red: allergies, intolerances, medicine interactions; amber: restricted, health clashes) and whether the staff acknowledged it today — cook and caretaker placements" })
   foodProfile(@Req() req: Req, @Param('pid') pid: string) {
     return this.cook.getProfileForPlacement(req.user, pid);
   }
@@ -246,7 +250,7 @@ export class ClientCareController {
 
   @Put('food-profile')
   @ApiOperation({ summary: 'Write the food profile. Every cook working here is notified with what changed.' })
-  @ApiBody({ schema: { type: 'object', example: { diet_type: 'VEG', allergies: ['Peanuts'], spice_level: 2, salt: 'LOW', oil: 'LOW', health_conditions: ['DIABETIC'], cuisines: ['North Indian'], dislikes: 'Karela', family_size: 4, notes: '', meal_times: { BREAKFAST: '08:30', LUNCH: '13:00', DINNER: '20:30' } } } })
+  @ApiBody({ schema: { type: 'object', example: { diet_type: 'VEG', allergies: ['Peanuts'], no_known_allergies: false, spice_level: 2, salt: 'LOW', oil: 'LOW', health_conditions: ['DIABETIC'], cuisines: ['North Indian'], dislikes: 'Karela', family_size: 4, notes: '', meal_times: { BREAKFAST: '08:30', LUNCH: '13:00', DINNER: '20:30' }, texture: 'SOFT', intolerances: ['Lactose'], food_med_interactions: ['No grapefruit (BP medicine)'], restricted: ['Sugar'], medical_diet_notes: 'Diabetic diet' } } })
   saveProfile(@Req() req: Req, @Body() body: Record<string, unknown>) {
     return this.cook.saveProfile(req.user.id, body);
   }
@@ -295,10 +299,28 @@ export class StaffCareController {
     return this.care.staffToday(req.user);
   }
 
+  @Post('allergy-ack')
+  @ApiOperation({ summary: "Caretaker or cook: I read today's food chart. { placement_id, profile_version } — once a day and again after every profile change (409 if the version is old)." })
+  allergyAck(@Req() req: Req, @Body() body: Record<string, unknown>) {
+    return this.cook.acknowledgeAllergies(req.user, body);
+  }
+
+  @Post('tasks/:id/not-consumed')
+  @ApiOperation({ summary: 'Meal not eaten: { reason: NAUSEA | REFUSED | FASTING | OTHER, notes? (required for OTHER), photo_file_ids? }. The family is told.' })
+  notConsumed(@Req() req: Req, @Param('id') id: string, @Body() body: Record<string, unknown>) {
+    return this.care.notConsumed(req.user, id, body);
+  }
+
   @Post('tasks/:id/done')
-  @ApiOperation({ summary: 'Tick a task. Vitals need value: BP {systolic, diastolic} or {value}. Optional notes, photo_file_ids[].' })
+  @ApiOperation({ summary: 'Tick a task. Vitals need value: BP {systolic, diastolic} or {value}. Meals: consumption FULL | PARTIAL (default FULL). Optional notes, photo_file_ids[]. Proof: the task\'s own tagged uploads are checked against its rule — 400 when care.proof_required is on and something is missing, else flagged PARTIAL_PROOF. Done after the window → LATE.' })
   done(@Req() req: Req, @Param('id') id: string, @Body() body: Record<string, unknown>) {
     return this.care.markDone(req.user, id, body);
+  }
+
+  @Post('tasks/:id/ack')
+  @ApiOperation({ summary: 'Reminder seen: stops the repeat reminders for this task (medicine / vital). Sets acknowledged_at.' })
+  ackTask(@Req() req: Req, @Param('id') id: string) {
+    return this.care.acknowledge(req.user, id);
   }
 
   @Post('tasks/:id/skip')
@@ -385,7 +407,21 @@ export class RmCareController {
   constructor(
     private readonly updates: ClientUpdatesService,
     private readonly instructions: InstructionsService,
+    private readonly care: CarePlanService,
+    private readonly cook: CookService,
   ) {}
+
+  @Put('clients/:id/food-profile')
+  @ApiOperation({ summary: "RM/BM/Admin write a household's food profile (D1). Same body as PUT /client/food-profile plus texture, intolerances[], food_med_interactions[], restricted[], medical_diet_notes, no_known_allergies. The staff must acknowledge it again; the family is told." })
+  saveFoodProfile(@Req() req: Req, @Param('id') id: string, @Body() body: Record<string, unknown>) {
+    return this.cook.saveProfileForRm(req.user, id, body);
+  }
+
+  @Get('alerts')
+  @ApiOperation({ summary: 'Missed medicine doses from today and yesterday still waiting for review, in your scope (the dashboard banner)' })
+  alerts(@Req() req: Req) {
+    return this.care.alerts(req.user);
+  }
 
   @Get('compliance')
   @ApiOperation({ summary: 'One row per active care/cook placement: today, missed doses, vital alerts, rating, instructions — RED/AMBER/GREEN' })

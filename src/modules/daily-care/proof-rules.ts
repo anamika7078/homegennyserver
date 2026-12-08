@@ -72,3 +72,28 @@ export function looksLikeJpeg(buf: Buffer): boolean {
 export function looksLikeMp4(buf: Buffer): boolean {
   return buf.length > 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp';
 }
+
+/** A proof file as the rule sees it. */
+export interface ProofFile { kind: string; tag: string | null }
+
+/**
+ * What the task's proof rule asks for that its own uploads do not cover yet,
+ * one entry per missing photo (two MOBILITY photos → two entries). One video
+ * covers a rule with `video_instead`.
+ */
+export function missingProof(rule: { photos: string[]; video_instead?: boolean } | undefined, files: ProofFile[]): string[] {
+  if (!rule) return [];
+  if (rule.video_instead && files.some((f) => f.kind === 'VIDEO')) return [];
+  const have = new Map<string, number>();
+  for (const f of files) if (f.tag) have.set(f.tag, (have.get(f.tag) ?? 0) + 1);
+  const missing: string[] = [];
+  for (const tag of rule.photos) {
+    const n = have.get(tag) ?? 0;
+    if (n > 0) have.set(tag, n - 1);
+    else missing.push(tag);
+  }
+  return missing;
+}
+
+/** "MEAL_AFTER" → "meal after" for messages. */
+export const tagWords = (t: string) => t.replace(/_/g, ' ').toLowerCase();

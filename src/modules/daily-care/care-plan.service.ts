@@ -22,7 +22,9 @@ import {
 import { CareFilesService } from './care-files.service';
 import { CareEventsService } from './care-events.service';
 import { CareSettingsService, Window } from './care-settings.service';
-import { computeWindow } from './proof-rules';
+import { computeWindow, istInstant, mergeFlags, missingProof, proofTypeOf, tagWords, windowOf } from './proof-rules';
+import { MEALS, foodChart } from './cook.service';
+import { PushService } from '../push/push.service';
 
 /**
  * Phase C — the client's care plan for a caretaker, and the caretaker's day.
@@ -33,15 +35,45 @@ import { computeWindow } from './proof-rules';
  * today only, on first read or by the hourly sweep — so a plan written today
  * never produces a backlog of "missed" doses for days it didn't exist.
  *
- * A dose not ticked an hour after its time is MISSED, and the client and RM
- * are told. A vital outside its range raises an escalation at once.
+ * A dose not ticked `care.missed_after_min` (30) after its time is MISSED; any
+ * other task when its proof window closes. The RM is told once, and the client
+ * too when the task type's proof rule says alert_client. Due medicines and
+ * vitals push a reminder to the caretaker every `care.reminder_every_min` until
+ * acknowledged or missed. A vital outside its range raises an escalation at once.
  */
 
 const ROUTES = ['ORAL', 'INJECTION', 'DROPS', 'INHALER', 'TOPICAL', 'OTHER'];
 const FOOD = ['BEFORE', 'AFTER', 'WITH', 'ANY'];
 const ACTIVITY_TYPES = ['EXERCISE', 'PHYSIO', 'WALK', 'BATH', 'POSITION_CHANGE', 'OTHER'];
-/** How long after its time a dose may still be ticked before it counts as missed. */
-export const MISSED_AFTER_MIN = 60;
+/**
+ * How long after its time a dose may still be ticked before it counts as missed
+ * (D2). The live value is the Admin setting `care.missed_after_min`; this is its
+ * default, for screens that only estimate (the staff snapshot).
+ */
+export const MISSED_AFTER_MIN = 30;
+/** A task is "due soon" this many minutes before its time. */
+const DUE_SOON_MIN = 15;
+const FREQUENCIES = ['DAILY', 'ALTERNATE', 'WEEKLY'];
+const DAY_NAMES = ['', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+/** ISO weekday of a YYYY-MM-DD: Mon = 1 … Sun = 7. */
+const isoDay = (date: string) => new Date(`${date}T00:00:00Z`).getUTCDay() || 7;
+/** Does this medicine fall on `date`? Daily unless it says otherwise. */
+export function medOnDate(m: { start_date?: string; end_date?: string; frequency?: string; days_of_week?: number[] }, date: string) {
+  if ((m.start_date && date < m.start_date) || (m.end_date && date > m.end_date)) return false;
+  if (m.frequency === 'ALTERNATE' && m.start_date) {
+    const days = Math.round((Date.parse(date) - Date.parse(m.start_date)) / 86_400_000);
+    return days % 2 === 0;
+  }
+  if (m.frequency === 'WEEKLY') return (m.days_of_week ?? []).includes(isoDay(date));
+  return true;
+}
+const freqText = (m: { frequency?: string; days_of_week?: number[] }) =>
+  m.frequency === 'ALTERNATE' ? ' · every other day' : m.frequency === 'WEEKLY' ? ` · ${(m.days_of_week ?? []).map((d) => DAY_NAMES[d]).join(', ')}` : '';
+/** Who may write the plan (D1: the RM side too). */
+const PLAN_WRITERS = ['CLIENT', 'RM', 'BM', 'ADMIN'];
+const CONSUMPTION = ['FULL', 'PARTIAL', 'NOT_CONSUMED'];
+const NOT_CONSUMED_REASONS = ['NAUSEA', 'REFUSED', 'FASTING', 'OTHER'];
+const mealWord = (m: string) => m.charAt(0) + m.slice(1).toLowerCase();
 
 interface VitalDef { label: string; unit: string; min?: number; max?: number; bp?: boolean }
 const VITAL_DEFS: Record<string, VitalDef> = {
@@ -56,7 +88,7 @@ const VITAL_DEFS: Record<string, VitalDef> = {
 };
 const BP_DEFAULT = { systolic_min: 90, systolic_max: 140, diastolic_min: 60, diastolic_max: 90 };
 
-type Med = { id: string; name: string; dose: string; unit?: string; route: string; times: string[]; food_relation: string; start_date?: string; end_date?: string; instructions?: string; prescription_file_id?: string };
+type Med = { id: string; name: string; dose: string; unit?: string; route: string; times: string[]; food_relation: string; frequency?: 'ALTERNATE' | 'WEEKLY'; days_of_week?: number[]; start_date?: string; end_date?: string; instructions?: string; prescription_file_id?: string };
 type Vital = { id: string; type: string; times: string[]; min?: number; max?: number; systolic_min?: number; systolic_max?: number; diastolic_min?: number; diastolic_max?: number };
 type Activity = { id: string; type: string; title: string; times: string[]; duration_min?: number; notes?: string };
 
@@ -79,6 +111,7 @@ export class CarePlanService {
     private readonly files: CareFilesService,
     private readonly events: CareEventsService,
     private readonly settings: CareSettingsService,
+    private readonly push: PushService,
   ) {}
 
   // ── Plan ──────────────────────────────────────────────────────────────────
@@ -120,6 +153,17 @@ export class CarePlanService {
       const start = m.start_date ? parseDate(m.start_date, `${f}.start_date`) : undefined;
       const end = m.end_date ? parseDate(m.end_date, `${f}.end_date`) : undefined;
       if (start && end && end < start) throw new BadRequestException(`${f}: end_date is before start_date.`);
+      const frequency = (s(m.frequency) || 'DAILY').toUpperCase();
+      if (!FREQUENCIES.includes(frequency)) throw new BadRequestException(`${f}.frequency must be one of ${FREQUENCIES.join(', ')}.`);
+      let days: number[] = [];
+      if (frequency === 'WEEKLY') {
+        const raw = Array.isArray(m.days_of_week) ? m.days_of_week : list(m.days_of_week);
+        days = [...new Set(raw.map(Number))].sort((a, b) => a - b);
+        if (!days.length || days.some((d) => !Number.isInteger(d) || d < 1 || d > 7)) {
+          throw new BadRequestException(`${f}.days_of_week: pick the days, 1 = Monday … 7 = Sunday.`);
+        }
+      }
+      if (frequency === 'ALTERNATE' && !start) throw new BadRequestException(`${f}: every-other-day medicine needs start_date (the first day it is given).`);
       if (m.prescription_file_id && !target.placementId) {
         throw new BadRequestException(`${f}: attach the prescription after the booking is confirmed.`);
       }
@@ -134,6 +178,9 @@ export class CarePlanService {
         route,
         times: parseTimes(m.times, `${f}.times`),
         food_relation: food,
+        // Daily is left unstored, so plans written before frequency existed do not read as changed.
+        ...(frequency !== 'DAILY' ? { frequency: frequency as 'ALTERNATE' | 'WEEKLY' } : {}),
+        ...(frequency === 'WEEKLY' ? { days_of_week: days } : {}),
         ...(start ? { start_date: start } : {}),
         ...(end ? { end_date: end } : {}),
         ...(s(m.instructions) ? { instructions: s(m.instructions) } : {}),
@@ -214,7 +261,7 @@ export class CarePlanService {
   private diff(prev: CarePlan | null, next: Awaited<ReturnType<CarePlanService['parsePlan']>>) {
     if (!prev) return [{ type: 'CREATED', text: 'New care plan' }];
     const out: { type: string; text: string; medical?: boolean }[] = [];
-    const medText = (m: Med) => `${m.name} ${m.dose}${m.unit ? ` ${m.unit}` : ''} at ${m.times.join(', ')}`;
+    const medText = (m: Med) => `${m.name} ${m.dose}${m.unit ? ` ${m.unit}` : ''} at ${m.times.join(', ')}${freqText(m)}`;
     const cmp = <T extends { id: string }>(a: T[], b: T[], kind: string, label: (x: T) => string, medical: boolean) => {
       const before = new Map(a.map((x) => [x.id, x]));
       const after = new Map(b.map((x) => [x.id, x]));
@@ -244,9 +291,13 @@ export class CarePlanService {
       this.prisma.carePlan.findMany({
         where: { placementId },
         orderBy: { version: 'desc' },
-        select: { id: true, version: true, status: true, createdAt: true, changes: true },
+        select: { id: true, version: true, status: true, createdAt: true, changes: true, createdBy: true, createdByRole: true },
       }),
     ]);
+    const editorIds = [...new Set(versions.map((v) => v.createdBy).filter((x): x is string => !!x))];
+    const editors = new Map(
+      (editorIds.length ? await this.prisma.user.findMany({ where: { id: { in: editorIds } }, select: { id: true, fullName: true } }) : []).map((u) => [u.id, u.fullName]),
+    );
     let ack: { acknowledged_at: Date | null; seen_at: Date | null } | null = null;
     if (active) {
       const a = await this.prisma.clientInputAck.findFirst({
@@ -258,9 +309,12 @@ export class CarePlanService {
       placement_id: placementId,
       staff: { id: ctx.staff.id, name: ctx.staff.fullName, series: ctx.staff.series },
       client: { id: ctx.client.id, name: ctx.client.customerName },
-      plan: active ? this.planDto(active) : null,
+      plan: active ? { ...this.planDto(active), created_by_name: active.createdBy ? editors.get(active.createdBy) ?? null : null } : null,
       staff_acknowledged_at: ack?.acknowledged_at ?? null,
-      versions: versions.map((v) => ({ id: v.id, version: v.version, status: v.status, created_at: v.createdAt, changes: v.changes })),
+      versions: versions.map((v) => ({
+        id: v.id, version: v.version, status: v.status, created_at: v.createdAt, changes: v.changes,
+        created_by_role: v.createdByRole, created_by_name: v.createdBy ? editors.get(v.createdBy) ?? null : null,
+      })),
       vital_types: Object.entries(VITAL_DEFS).map(([k, d]) => ({ type: k, label: d.label, unit: d.unit, default_min: d.min, default_max: d.max, ...(d.bp ? BP_DEFAULT : {}) })),
     };
   }
@@ -279,13 +333,14 @@ export class CarePlanService {
       donts: p.donts,
       changes: p.changes,
       created_at: p.createdAt,
+      created_by_role: p.createdByRole,
     };
   }
 
-  /** The client writes (or rewrites) the plan. Always a new version. */
+  /** The client, or the RM / BM / Admin (D1), writes the plan. Always a new version. */
   async savePlan(user: AuthUser, placementId: string, body: Record<string, unknown>) {
     const ctx = await this.access.resolve(user, placementId, { write: true });
-    if (ctx.role !== 'CLIENT') throw new BadRequestException('Only the client writes the care plan.');
+    if (!PLAN_WRITERS.includes(ctx.role)) throw new BadRequestException('Only the client or the RM writes the care plan.');
     this.access.assertCare(ctx);
 
     const prev = await this.prisma.carePlan.findFirst({ where: { placementId, status: 'ACTIVE' } });
@@ -397,13 +452,25 @@ export class CarePlanService {
     ]);
     await this.ensureTasks(created, today);
 
+    const summary = changes.slice(0, 3).map((c) => c.text).join(' · ') + (changes.length > 3 ? ` · +${changes.length - 3} more` : '');
+    const byFamily = actorRole === 'CLIENT';
     await this.access.notify(
       [ctx.staff.userId],
-      created.version === 1 ? 'Care plan from the family' : 'Care plan changed — please read',
-      changes.slice(0, 3).map((c) => c.text).join(' · ') + (changes.length > 3 ? ` · +${changes.length - 3} more` : ''),
+      created.version === 1 ? (byFamily ? 'Care plan from the family' : 'Care plan from your RM') : 'Care plan changed — please read',
+      summary,
       'CARE_PLAN_UPDATED',
-      { placement_id: placementId, plan_id: created.id, version: created.version },
+      { placement_id: placementId, plan_id: created.id, version: created.version, by_role: actorRole },
     );
+    // The family must know when someone else changes their plan.
+    if (!byFamily) {
+      await this.access.notify(
+        [ctx.client.userId],
+        'Your care plan was updated by HomeGenny',
+        summary,
+        'CARE_PLAN_UPDATED',
+        { placement_id: placementId, plan_id: created.id, version: created.version, by_role: actorRole },
+      );
+    }
     return created;
   }
 
@@ -419,7 +486,7 @@ export class CarePlanService {
       rows.push({ ...base, ...r, windowStart: w.start, windowEnd: w.end });
     };
     for (const m of plan.medications as Med[]) {
-      if ((m.start_date && date < m.start_date) || (m.end_date && date > m.end_date)) continue;
+      if (!medOnDate(m, date)) continue;
       const food = m.food_relation && m.food_relation !== 'ANY' ? ` · ${m.food_relation.toLowerCase()} food` : '';
       for (const t of m.times) push({ sourceType: 'MEDICATION', sourceId: m.id, scheduledTime: t, title: `${m.name} ${m.dose}${m.unit ? ` ${m.unit}` : ''}${food}`.slice(0, 255) }, 'MEDICATION');
     }
@@ -433,6 +500,20 @@ export class CarePlanService {
           a.type === 'BATH' ? 'BATH' : 'ACTIVITY',
           a.duration_min,
         );
+      }
+    }
+    // Meals: one task per meal time the household set, named with the cook's dishes when there is a menu.
+    const profile = await this.prisma.foodProfile.findUnique({ where: { clientId: plan.clientId }, select: { mealTimes: true } });
+    const times = (profile?.mealTimes ?? {}) as Record<string, string>;
+    const meals = MEALS.filter((m) => times[m]);
+    if (meals.length) {
+      const menu = await this.prisma.menuPlan.findMany({
+        where: { menuDate: dbDate(date), meal: { in: meals }, placement: { clientId: plan.clientId } },
+        select: { meal: true, dishes: true },
+      });
+      for (const m of meals) {
+        const dishes = menu.filter((x) => x.meal === m).flatMap((x) => ((x.dishes as { name: string }[]) ?? []).map((d) => d.name));
+        push({ sourceType: 'MEAL', sourceId: m, scheduledTime: times[m], title: `${mealWord(m)}${dishes.length ? ` · ${dishes.join(', ')}` : ''}`.slice(0, 255) }, 'MEAL');
       }
     }
     return rows;
@@ -449,24 +530,66 @@ export class CarePlanService {
     })));
   }
 
-  /** PENDING past its grace time → MISSED. Earlier days are entirely closed. */
-  private async markMissed(placementId?: string) {
-    const now = istNow();
-    const where = placementId ? Prisma.sql`AND placement_id = ${placementId}::uuid` : Prisma.empty;
-    const missed = await this.prisma.$queryRaw<{ id: string; placement_id: string; scheduled_time: string }[]>`
-      UPDATE care_tasks SET status = 'MISSED', updated_at = NOW()
-       WHERE status = 'PENDING' ${where}
-         AND (task_date < ${dbDate(now.date)}::date
-              OR (task_date = ${dbDate(now.date)}::date
-                  AND (split_part(scheduled_time, ':', 1)::int * 60 + split_part(scheduled_time, ':', 2)::int) + ${MISSED_AFTER_MIN} < ${now.minutes}))
-       RETURNING id, placement_id, scheduled_time`;
-    await this.events.logMany(missed.map((t) => ({
-      taskId: t.id, placementId: t.placement_id, event: 'MISSED' as const, actorRole: 'SYSTEM',
-      payload: { time: t.scheduled_time, grace_min: MISSED_AFTER_MIN },
-    })));
+  /**
+   * The household's meal times changed: today's pending meal tasks follow, for
+   * every active care placement there. A pending meal task that already has
+   * proof is kept (its proof points at it).
+   */
+  async refreshMealTasks(clientId: string, actor: { id: string | null; role: string }) {
+    const today = istNow().date;
+    const plans = await this.prisma.carePlan.findMany({
+      where: { clientId, status: 'ACTIVE', placement: { status: { in: ACTIVE_PLACEMENT as never } } },
+    });
+    for (const plan of plans) {
+      const want = new Set((await this.rowsFor(plan, today)).filter((r) => r.sourceType === 'MEAL').map((r) => `${r.sourceId}|${r.scheduledTime}|${r.title}`));
+      const pending = await this.prisma.careTask.findMany({
+        where: { placementId: plan.placementId, taskDate: dbDate(today), sourceType: 'MEAL', status: 'PENDING' },
+        select: { id: true, sourceId: true, scheduledTime: true, title: true },
+      });
+      const stale = pending.filter((t) => !want.has(`${t.sourceId}|${t.scheduledTime}|${t.title}`));
+      if (stale.length) {
+        const withProof = new Set((await this.prisma.careFile.findMany({ where: { taskId: { in: stale.map((t) => t.id) } }, select: { taskId: true } })).map((x) => x.taskId));
+        const gone = stale.filter((t) => !withProof.has(t.id));
+        await this.prisma.careTask.deleteMany({ where: { id: { in: gone.map((t) => t.id) } } });
+        await this.events.logMany(gone.map((t) => ({
+          taskId: t.id, placementId: plan.placementId, event: 'REMOVED' as const, actorId: actor.id, actorRole: actor.role,
+          payload: { reason: 'FOOD_PROFILE_CHANGED', title: t.title, time: t.scheduledTime },
+        })));
+      }
+      await this.ensureTasks(plan, today);
+    }
   }
 
-  private taskDto(t: CareTask, plan?: CarePlan | null) {
+  /**
+   * PENDING past its time → MISSED, with the MISSED flag and an RM review.
+   * A medicine at scheduled time + `care.missed_after_min` (D2); anything else
+   * when its proof window closes (scheduled + 60 for rows made before windows).
+   */
+  private async markMissed(placementId?: string) {
+    const graceMin = await this.settings.get('missed_after_min');
+    const where = placementId ? Prisma.sql`AND placement_id = ${placementId}::uuid` : Prisma.empty;
+    const missed = await this.prisma.$queryRaw<{ id: string; placement_id: string; scheduled_time: string; source_type: string }[]>`
+      UPDATE care_tasks
+         SET status = 'MISSED',
+             updated_at = NOW(),
+             flags = CASE WHEN COALESCE(flags, '[]'::jsonb) ? 'MISSED' THEN flags ELSE COALESCE(flags, '[]'::jsonb) || '["MISSED"]'::jsonb END,
+             review_status = CASE WHEN review_status IN ('NONE') OR review_status IS NULL THEN 'PENDING' ELSE review_status END
+       WHERE status = 'PENDING' ${where}
+         AND task_date <= ${dbDate(istNow().date)}::date
+         AND NOW() > CASE
+               WHEN source_type = 'MEDICATION'
+                 THEN ((task_date + scheduled_time::time) AT TIME ZONE 'Asia/Kolkata') + make_interval(mins => ${graceMin}::int)
+               ELSE COALESCE(window_end, ((task_date + scheduled_time::time) AT TIME ZONE 'Asia/Kolkata') + interval '60 minutes')
+             END
+       RETURNING id, placement_id, scheduled_time, source_type`;
+    await this.events.logMany(missed.map((t) => ({
+      taskId: t.id, placementId: t.placement_id, event: 'MISSED' as const, actorRole: 'SYSTEM',
+      payload: { time: t.scheduled_time, ...(t.source_type === 'MEDICATION' ? { grace_min: graceMin } : { rule: 'WINDOW_CLOSED' }) },
+    })));
+    return missed.length;
+  }
+
+  private taskDto(t: CareTask, plan?: CarePlan | null, proof?: { rules: Record<string, { photos: string[]; video_instead?: boolean }>; files: { kind: string; tag: string | null }[] }) {
     let target: Record<string, unknown> | undefined;
     if (t.sourceType === 'VITAL' && plan) {
       const v = (plan.vitals as Vital[]).find((x) => x.id === t.sourceId);
@@ -494,8 +617,34 @@ export class CarePlanService {
       window_end: t.windowEnd,
       flags: t.flags,
       review_status: t.reviewStatus,
+      acknowledged_at: t.acknowledgedAt,
+      reminder_count: t.reminderCount,
+      due_soon: this.dueSoon(t),
+      consumption: t.consumption,
+      not_consumed_reason: t.notConsumedReason,
+      ...(proof ? { proof: this.proofDto(t, plan, proof.rules, proof.files) } : {}),
       ...(target ? { target } : {}),
     };
+  }
+
+  /** What the app must collect for this task, and what it already has. */
+  private proofDto(t: CareTask, plan: CarePlan | null | undefined, rules: Record<string, { photos: string[]; video_instead?: boolean }>, files: { kind: string; tag: string | null }[]) {
+    const type = proofTypeOf(t, plan);
+    const rule = rules[type];
+    return {
+      type,
+      required: rule?.photos ?? [],
+      video_instead: !!rule?.video_instead,
+      uploaded: files.map((f) => f.tag ?? f.kind),
+      missing: missingProof(rule, files),
+    };
+  }
+
+  /** PENDING and its time is within the next DUE_SOON_MIN minutes. */
+  private dueSoon(t: CareTask) {
+    if (t.status !== 'PENDING') return false;
+    const left = istInstant(dateStr(t.taskDate), t.scheduledTime).getTime() - Date.now();
+    return left >= 0 && left <= DUE_SOON_MIN * 60_000;
   }
 
   /** The checklist and report for one day — what the client and RM look at. */
@@ -515,6 +664,11 @@ export class CarePlanService {
       const p = id === plan?.id ? plan : await this.prisma.carePlan.findUnique({ where: { id } });
       if (p) plans.set(id, p);
     }
+    const rules = (await this.settings.get('proof_rules')) as unknown as Record<string, { photos: string[]; video_instead?: boolean }>;
+    const proofFiles = tasks.length
+      ? await this.prisma.careFile.findMany({ where: { taskId: { in: tasks.map((t) => t.id) } }, select: { taskId: true, kind: true, tag: true } })
+      : [];
+    const filesOf = (id: string) => proofFiles.filter((f) => f.taskId === id);
     const count = (st: string) => tasks.filter((t) => t.status === st).length;
     const due = tasks.filter((t) => t.status !== 'PENDING').length;
     return {
@@ -530,7 +684,7 @@ export class CarePlanService {
         out_of_range: tasks.filter((t) => t.outOfRange).length,
         adherence_pct: due ? Math.round((count('DONE') / due) * 100) : null,
       },
-      tasks: tasks.map((t) => this.taskDto(t, t.planId ? plans.get(t.planId) : null)),
+      tasks: tasks.map((t) => this.taskDto(t, t.planId ? plans.get(t.planId) : null, { rules, files: filesOf(t.id) })),
       report: report ? this.reportDto(report) : null,
     };
   }
@@ -598,13 +752,48 @@ export class CarePlanService {
     const foreign = linked.filter((f) => f.taskId && f.taskId !== task.id).map((f) => f.id);
     if (foreign.length) throw new BadRequestException(`These files are proof of another task: ${foreign.join(', ')}`);
     const photos = [...new Set([...listed, ...linked.filter((f) => f.taskId === task.id).map((f) => f.id)])];
+    const plan = task.planId ? await this.prisma.carePlan.findUnique({ where: { id: task.planId } }) : null;
+    const cfg = await this.settings.all();
+
+    // Meals: how much was eaten. Not eaten needs a reason, and no photos are required then.
+    let consumption: string | null = null;
+    let notConsumedReason: string | null = null;
+    if (task.sourceType === 'MEAL') {
+      consumption = (s(body.consumption) || 'FULL').toUpperCase();
+      if (!CONSUMPTION.includes(consumption)) throw new BadRequestException(`consumption must be one of ${CONSUMPTION.join(', ')}.`);
+      if (consumption === 'NOT_CONSUMED') {
+        notConsumedReason = s(body.reason ?? body.not_consumed_reason).toUpperCase();
+        if (!NOT_CONSUMED_REASONS.includes(notConsumedReason)) throw new BadRequestException(`Say why it was not eaten: ${NOT_CONSUMED_REASONS.join(', ')}.`);
+        if (notConsumedReason === 'OTHER' && !s(body.notes)) throw new BadRequestException('With reason OTHER, write what happened in notes.');
+      }
+      if (cfg.allergy_required) {
+        const fp = await this.prisma.foodProfile.findUnique({ where: { clientId: ctx.client.id }, select: { version: true } });
+        const acked = !fp || !!(await this.prisma.careAllergyAck.findFirst({
+          where: { placementId: ctx.placement.id, staffId: ctx.staff.id, ackDate: dbDate(istNow().date), profileVersion: fp.version },
+        }));
+        if (!acked) throw new BadRequestException("Read today's food chart and acknowledge the allergies first.");
+      }
+    }
+
+    // Proof (§3.2): the task's own tagged uploads against its rule.
+    const proofFiles = await this.prisma.careFile.findMany({ where: { taskId: task.id }, select: { kind: true, tag: true } });
+    const rule = (cfg.proof_rules as unknown as Record<string, { photos: string[]; video_instead?: boolean }>)[proofTypeOf(task, plan)];
+    const missing = consumption === 'NOT_CONSUMED' ? [] : missingProof(rule, proofFiles);
+    if (missing.length && cfg.proof_required) {
+      throw new BadRequestException(`Proof missing: ${missing.map((t) => `${tagWords(t)} photo`).join(', ')}${rule?.video_instead ? ' (or one video)' : ''}. Upload it with this task, then mark done.`);
+    }
+    const added: string[] = [];
+    if (missing.length) added.push('PARTIAL_PROOF');
+    if (Date.now() > windowOf(task, plan, cfg.windows as Record<string, Window>).end.getTime()) added.push('LATE');
+    // A flag goes to the RM's review once proof is expected: the rule is on, or
+    // the app sent proof. Ticks from the old app (no proof at all) stay out of it.
+    const toReview = added.length > 0 && (cfg.proof_required || proofFiles.length > 0) && (task.reviewStatus === 'NONE' || !task.reviewStatus);
 
     let value: Record<string, unknown> | null = null;
     let outOfRange = false;
     let critical = false;
     let readingText = '';
     if (task.sourceType === 'VITAL') {
-      const plan = task.planId ? await this.prisma.carePlan.findUnique({ where: { id: task.planId } }) : null;
       const v = (plan?.vitals as Vital[] | undefined)?.find((x) => x.id === task.sourceId);
       const raw = (typeof body.value === 'string' ? JSON.parse(body.value) : body.value ?? {}) as Record<string, unknown>;
       if (v?.type === 'BP') {
@@ -642,6 +831,10 @@ export class CarePlanService {
         notes: String(body.notes ?? '').trim() || null,
         photoFileIds: photos as Prisma.InputJsonValue,
         submittedAt: new Date(),
+        consumption,
+        notConsumedReason,
+        flags: mergeFlags(task.flags, added) as Prisma.InputJsonValue,
+        ...(toReview ? { reviewStatus: 'PENDING' } : {}),
         updatedAt: new Date(),
       },
     });
@@ -670,10 +863,30 @@ export class CarePlanService {
     }
     await this.events.log({
       taskId: task.id, placementId: ctx.placement.id, event: 'DONE', actorId: user.id, actorRole: 'STAFF',
-      payload: { photo_file_ids: photos, late, out_of_range: outOfRange, ...(value ? { value } : {}) },
+      payload: {
+        photo_file_ids: photos, late, out_of_range: outOfRange, ...(value ? { value } : {}),
+        ...(consumption ? { consumption } : {}), ...(notConsumedReason ? { reason: notConsumedReason } : {}),
+        ...(added.length ? { flags_added: added } : {}), ...(missing.length ? { proof_missing: missing } : {}),
+      },
     });
-    const plan = updated.planId ? await this.prisma.carePlan.findUnique({ where: { id: updated.planId } }) : null;
-    return this.taskDto(updated, plan);
+    if (consumption === 'NOT_CONSUMED') {
+      await this.access.notify(
+        [ctx.client.userId],
+        `${task.title.split(' · ')[0]} not eaten`,
+        `Reason: ${notConsumedReason!.toLowerCase()}${s(body.notes) ? ` — ${s(body.notes)}` : ''} (${ctx.staff.fullName}).`,
+        'CARE_MEAL_NOT_CONSUMED',
+        { placement_id: ctx.placement.id, task_id: task.id, reason: notConsumedReason },
+      );
+    }
+    return this.taskDto(updated, plan, { rules: cfg.proof_rules as unknown as Record<string, { photos: string[]; video_instead?: boolean }>, files: proofFiles });
+  }
+
+  /** A meal the patient did not eat: reason required (NAUSEA, REFUSED, FASTING, OTHER + notes); a photo is optional. */
+  async notConsumed(user: AuthUser, taskId: string, body: Record<string, unknown>) {
+    const task = await this.prisma.careTask.findUnique({ where: { id: taskId }, select: { sourceType: true } });
+    if (!task) throw new NotFoundException('Task not found.');
+    if (task.sourceType !== 'MEAL') throw new BadRequestException('Only a meal can be marked not eaten.');
+    return this.markDone(user, taskId, { ...body, consumption: 'NOT_CONSUMED' });
   }
 
   async skip(user: AuthUser, taskId: string, body: Record<string, unknown>) {
@@ -692,6 +905,19 @@ export class CarePlanService {
     return this.taskDto(updated);
   }
 
+  /** The caretaker saw the reminder: reminders for this task stop. */
+  async acknowledge(user: AuthUser, taskId: string) {
+    const { task, ctx } = await this.taskForStaff(user, taskId);
+    if (task.status !== 'PENDING') throw new BadRequestException(`This task is already ${task.status.toLowerCase()}.`);
+    if (task.acknowledgedAt) return this.taskDto(task);
+    const updated = await this.prisma.careTask.update({ where: { id: task.id }, data: { acknowledgedAt: new Date(), updatedAt: new Date() } });
+    await this.events.log({
+      taskId: task.id, placementId: ctx.placement.id, event: 'ACKED', actorId: user.id, actorRole: 'STAFF',
+      payload: { reminders_sent: task.reminderCount },
+    });
+    return this.taskDto(updated);
+  }
+
   /** The caretaker's own view: every active care placement, today's list, today's report. */
   async staffToday(user: AuthUser) {
     const staff = await this.access.staffForUser(user.id);
@@ -704,10 +930,17 @@ export class CarePlanService {
       const ack = plan
         ? await this.prisma.clientInputAck.findFirst({ where: { staffId: staff.id, inputType: 'CARE_PLAN', inputId: plan.id, version: plan.version } })
         : null;
+      const fp = await this.prisma.foodProfile.findUnique({ where: { clientId: placement.clientId } });
+      const foodAck = fp
+        ? await this.prisma.careAllergyAck.findFirst({ where: { placementId: placement.id, staffId: staff.id, ackDate: dbDate(istNow().date), profileVersion: fp.version }, select: { id: true } })
+        : null;
       out.push({
         placement_id: placement.id,
         client: { id: placement.clientId, name: client?.customerName ?? null, address: client?.address ?? null },
         plan: plan ? { id: plan.id, version: plan.version, acknowledged: !!ack?.acknowledgedAt, changes: ack?.acknowledgedAt ? [] : plan.changes } : null,
+        food_chart: foodChart(fp),
+        // Until acknowledged for today and the current version (POST /staff/care/allergy-ack).
+        allergy_ack_required: !!fp && !foodAck,
         summary: day.summary,
         tasks: day.tasks,
         report: day.report,
@@ -766,12 +999,9 @@ export class CarePlanService {
     return this.reportDto(row);
   }
 
-  // ── Sweep ─────────────────────────────────────────────────────────────────
+  // ── Crons ─────────────────────────────────────────────────────────────────
 
-  /**
-   * Hourly: make today's checklist for every active care plan, close what is
-   * overdue, and tell the client and RM once per missed dose.
-   */
+  /** Hourly: make today's checklist for every active care plan, then a tick. */
   @Cron(CronExpression.EVERY_HOUR)
   async sweep() {
     const today = istNow().date;
@@ -779,24 +1009,143 @@ export class CarePlanService {
       where: { status: 'ACTIVE', placement: { status: { in: ACTIVE_PLACEMENT as never } } },
     });
     for (const p of plans) await this.ensureTasks(p, today).catch((e) => this.logger.warn(`ensureTasks ${p.id}: ${e.message}`));
-    await this.markMissed();
+    const t = await this.tick();
+    return { plans: plans.length, ...t };
+  }
+
+  private ticking = false;
+
+  /**
+   * Every minute: close what is overdue, tell the RM (and the client where the
+   * proof rule says so) once per missed task, and remind the caretaker about
+   * due medicines and vitals. Safe to run twice; a tick still running skips the next.
+   */
+  @Cron(CronExpression.EVERY_MINUTE)
+  async tick() {
+    if (this.ticking) return { missed: 0, missed_notified: 0, reminded: 0, skipped: true };
+    this.ticking = true;
+    try {
+      const missed = await this.markMissed();
+      const missedNotified = await this.notifyMissed();
+      const reminded = await this.remind();
+      return { missed, missed_notified: missedNotified, reminded };
+    } catch (e) {
+      this.logger.warn(`care tick: ${(e as Error).message}`);
+      return { missed: 0, missed_notified: 0, reminded: 0, error: (e as Error).message };
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  /** One alert per missed task from today or yesterday, claimed through notified_at. */
+  private async notifyMissed() {
+    const today = istNow().date;
+    const rules = await this.settings.get('proof_rules');
     const missed = await this.prisma.careTask.findMany({
-      where: { sourceType: 'MEDICATION', status: 'MISSED', notifiedAt: null, taskDate: { gte: dbDate(addDays(today, -1)) } },
+      where: { status: 'MISSED', notifiedAt: null, taskDate: { gte: dbDate(addDays(today, -1)) } },
+      orderBy: { taskDate: 'asc' },
       take: 500,
     });
+    let sent = 0;
     for (const t of missed) {
+      const claimed = await this.prisma.careTask.updateMany({ where: { id: t.id, notifiedAt: null }, data: { notifiedAt: new Date() } });
+      if (!claimed.count) continue;
       const ctx = await this.access.resolve({ id: '', role: 'ADMIN' }, t.placementId).catch(() => null);
-      if (ctx) {
-        await this.access.notify(
-          [ctx.client.userId, await this.access.rmOf(ctx)],
-          'Medicine dose missed',
-          `${t.title} due at ${t.scheduledTime} on ${dateStr(t.taskDate)} was not marked given (${ctx.client.customerName}).`,
-          'CARE_DOSE_MISSED',
-          { placement_id: t.placementId, task_id: t.id },
-        );
-      }
-      await this.prisma.careTask.update({ where: { id: t.id }, data: { notifiedAt: new Date() } });
+      if (!ctx) continue;
+      const isMed = t.sourceType === 'MEDICATION';
+      const rule = rules[t.sourceType as keyof typeof rules] as { alert_client?: boolean } | undefined;
+      const tellClient = isMed || !!rule?.alert_client;
+      await this.access.notify(
+        [await this.access.rmOf(ctx), tellClient ? ctx.client.userId : null],
+        isMed ? 'Medicine dose missed' : 'Care task missed',
+        `${t.title} due at ${t.scheduledTime} on ${dateStr(t.taskDate)} was not marked ${isMed ? 'given' : 'done'} (${ctx.client.customerName}, ${ctx.staff.fullName}).`,
+        isMed ? 'CARE_DOSE_MISSED' : 'CARE_TASK_MISSED',
+        { placement_id: t.placementId, task_id: t.id, type: t.sourceType },
+      );
+      sent++;
     }
-    return { plans: plans.length, missed_notified: missed.length };
+    return sent;
+  }
+
+  /**
+   * Due medicine or vital, not acknowledged and not yet missed: push the
+   * caretaker at its time and every `care.reminder_every_min` after. The first
+   * reminder is also an in-app notification; repeats are push only.
+   */
+  private async remind() {
+    const { reminder_every_min: every, missed_after_min: grace } = await this.settings.all();
+    const today = istNow().date;
+    const due = await this.prisma.$queryRaw<{ id: string; placement_id: string; title: string; scheduled_time: string; source_type: string; reminder_count: number; user_id: string | null }[]>`
+      SELECT t.id, t.placement_id, t.title, t.scheduled_time, t.source_type, t.reminder_count, s.user_id
+        FROM care_tasks t
+        JOIN placements p ON p.id = t.placement_id
+        JOIN staff_applicants s ON s.id = p.staff_id
+       WHERE t.status = 'PENDING'
+         AND t.source_type IN ('MEDICATION', 'VITAL')
+         AND t.task_date = ${dbDate(today)}::date
+         AND t.acknowledged_at IS NULL
+         AND NOW() >= ((t.task_date + t.scheduled_time::time) AT TIME ZONE 'Asia/Kolkata')
+         AND NOW() < CASE WHEN t.source_type = 'MEDICATION'
+                          THEN ((t.task_date + t.scheduled_time::time) AT TIME ZONE 'Asia/Kolkata') + make_interval(mins => ${grace}::int)
+                          ELSE COALESCE(t.window_end, ((t.task_date + t.scheduled_time::time) AT TIME ZONE 'Asia/Kolkata') + interval '60 minutes') END
+         AND (t.last_reminded_at IS NULL OR t.last_reminded_at <= NOW() - make_interval(mins => ${every}::int) + interval '10 seconds')
+       ORDER BY t.scheduled_time
+       LIMIT 500`;
+    let sent = 0;
+    for (const t of due) {
+      // Claim the slot first, so two ticks never send the same reminder.
+      const claimed = await this.prisma.careTask.updateMany({
+        where: { id: t.id, reminderCount: t.reminder_count, acknowledgedAt: null, status: 'PENDING' },
+        data: { reminderCount: { increment: 1 }, lastRemindedAt: new Date() },
+      });
+      if (!claimed.count) continue;
+      const isMed = t.source_type === 'MEDICATION';
+      const title = isMed ? `Medicine due: ${t.title}` : `${t.title} due`;
+      const body = `${t.scheduled_time} — tap to open the task and add proof.`;
+      const data = { placement_id: t.placement_id, task_id: t.id, type: t.source_type, reminder: t.reminder_count + 1 };
+      if (t.reminder_count === 0) await this.access.notify([t.user_id], title, body, 'CARE_TASK_REMINDER', data);
+      else await this.push.send([t.user_id], title, body, { template: 'CARE_TASK_REMINDER', ...data });
+      await this.events.log({
+        taskId: t.id, placementId: t.placement_id, event: 'REMINDED', actorRole: 'SYSTEM',
+        payload: { reminder: t.reminder_count + 1, channel: t.reminder_count === 0 ? 'IN_APP+PUSH' : 'PUSH' },
+      });
+      sent++;
+    }
+    return sent;
+  }
+
+  /** Missed doses from today and yesterday still waiting for the RM, in the caller's scope. */
+  async alerts(user: AuthUser) {
+    const today = istNow().date;
+    const scope =
+      user.role === 'RM' ? Prisma.sql`AND (p.rm_id = ${user.id}::uuid OR s.assigned_rm_id = ${user.id}::uuid)`
+      : user.role === 'BM' && user.branchId ? Prisma.sql`AND p.branch_id = ${user.branchId}::uuid`
+      : Prisma.empty;
+    const rows = await this.prisma.$queryRaw<{ id: string; placement_id: string; title: string; scheduled_time: string; task_date: Date; staff_name: string | null; client_name: string | null; reminder_count: number }[]>`
+      SELECT t.id, t.placement_id, t.title, t.scheduled_time, t.task_date, s.full_name AS staff_name, c.customer_name AS client_name, t.reminder_count
+        FROM care_tasks t
+        JOIN placements p ON p.id = t.placement_id
+        JOIN staff_applicants s ON s.id = p.staff_id
+        LEFT JOIN finance_customers c ON c.id = p.client_id
+       WHERE t.source_type = 'MEDICATION'
+         AND t.status = 'MISSED'
+         AND t.review_status = 'PENDING'
+         AND t.task_date >= ${dbDate(addDays(today, -1))}::date
+         ${scope}
+       ORDER BY t.task_date DESC, t.scheduled_time DESC
+       LIMIT 200`;
+    return {
+      count: rows.length,
+      items: rows.map((r) => ({
+        task_id: r.id,
+        placement_id: r.placement_id,
+        date: dateStr(r.task_date),
+        time: r.scheduled_time,
+        title: r.title,
+        staff_name: r.staff_name,
+        client_name: r.client_name,
+        reminders_sent: r.reminder_count,
+      })),
+    };
   }
 }

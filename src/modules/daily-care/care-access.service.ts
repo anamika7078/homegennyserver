@@ -8,6 +8,7 @@ import {
 import { Placement, Prisma, StaffSeries } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuthUser } from '../../common/guards/branch-scope.util';
+import { PushService } from '../push/push.service';
 
 /**
  * Who may see or change what on a placement, for everything in daily-care:
@@ -92,7 +93,10 @@ export function parseTimes(v: unknown, field: string): string[] {
 export class CareAccessService {
   private readonly logger = new Logger(CareAccessService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly push: PushService,
+  ) {}
 
   private async load(placementId: string) {
     const placement = await this.prisma.placement.findUnique({ where: { id: placementId } });
@@ -154,6 +158,35 @@ export class CareAccessService {
     return { ...base, role };
   }
 
+  /**
+   * The RM side may write a household's food profile (D1) when it is theirs:
+   * an RM with a placement there (or the staff's assigned RM), a BM of a branch
+   * with a placement there, or Admin.
+   */
+  async assertClientScope(user: AuthUser, clientId: string) {
+    const client = await this.prisma.financeCustomer.findUnique({ where: { id: clientId }, select: { id: true, customerName: true, userId: true } });
+    if (!client) throw new NotFoundException('Client not found.');
+    if (user.role === 'ADMIN') return client;
+    const ps = await this.prisma.placement.findMany({ where: { clientId }, select: { rmId: true, branchId: true, staffId: true } });
+    if (user.role === 'RM') {
+      if (ps.some((p) => p.rmId === user.id)) return client;
+      const assigned = await this.prisma.staffApplicant.count({ where: { id: { in: ps.map((p) => p.staffId) }, assignedRmId: user.id } });
+      if (assigned) return client;
+    }
+    if (user.role === 'BM' && ps.some((p) => !user.branchId || p.branchId === user.branchId)) return client;
+    throw new ForbiddenException('This client belongs to another RM.');
+  }
+
+  /** Staff logins working at this household now (caretakers and cooks). */
+  async householdStaffUsers(clientId: string, series?: StaffSeries[]) {
+    const ps = await this.prisma.placement.findMany({ where: { clientId, status: { in: ACTIVE_PLACEMENT as never } }, select: { staffId: true } });
+    const staff = await this.prisma.staffApplicant.findMany({
+      where: { id: { in: ps.map((p) => p.staffId) }, ...(series ? { series: { in: series } } : {}) },
+      select: { userId: true },
+    });
+    return staff.map((x) => x.userId).filter((x): x is string => !!x);
+  }
+
   assertCare(ctx: PlacementCtx) {
     if (!CARE_SERIES.includes(ctx.staff.series)) {
       throw new BadRequestException('Care plans are for caretaker (UC/SC) placements.');
@@ -206,9 +239,11 @@ export class CareAccessService {
 
   // ── notifications (in-app) ────────────────────────────────────────────────
 
+  /** In-app notification for each user, and a phone push to their live installs. */
   async notify(userIds: (string | null | undefined)[], title: string, body: string, template: string, payload: Record<string, unknown>) {
     const ids = [...new Set(userIds.filter((x): x is string => !!x))];
     if (!ids.length) return;
+    await this.push.send(ids, title, body, { template, ...payload });
     await this.prisma.notification
       .createMany({
         data: ids.map((userId) => ({

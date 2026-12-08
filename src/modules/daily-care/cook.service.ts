@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, forwardRef, Inject } from '@nestjs/common';
 import { FoodProfile, MealLog, MenuPlan, Prisma, StaffSeries } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuthUser } from '../../common/guards/branch-scope.util';
@@ -16,6 +16,8 @@ import {
 } from './care-access.service';
 import { CareFilesService } from './care-files.service';
 import { MenuCatalogService, dietsAllowed } from './menu-catalog.service';
+import { CareSettingsService } from './care-settings.service';
+import { CarePlanService } from './care-plan.service';
 
 const DOWS = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'];
 export interface TemplateItem {
@@ -51,14 +53,47 @@ const LOW_RATING = 3;
  * Words that clash with a health condition. Only a warning on the menu — a
  * family may well choose to have gulab jamun on a birthday.
  */
-const HEALTH_CLASHES: Record<string, string[]> = {
+export const HEALTH_CLASHES: Record<string, string[]> = {
   DIABETIC: ['sweet', 'halwa', 'kheer', 'gulab jamun', 'jalebi', 'ladoo', 'laddu', 'barfi', 'rasgulla', 'cake', 'sugar', 'mithai', 'payasam'],
   LOW_SODIUM: ['pickle', 'achar', 'papad', 'chips', 'namkeen'],
   LOW_FAT: ['fried', 'pakora', 'pakoda', 'puri', 'poori', 'bhatura', 'samosa', 'kachori', 'butter', 'malai'],
   NO_ONION_GARLIC: ['onion', 'garlic', 'pyaz', 'pyaaz', 'lehsun', 'lahsun'],
 };
 
+export const TEXTURES = ['REGULAR', 'SOFT', 'MASHED', 'PUREED', 'LIQUID'];
 const s = (v: unknown) => (v === undefined || v === null ? '' : String(v).trim());
+const truthy = (v: unknown) => v === true || v === 'true' || v === 1 || v === '1';
+const words = (k: string) => k.replace(/_/g, ' ').toLowerCase().replace(/^\w/, (c) => c.toUpperCase());
+
+/**
+ * The staff food chart (D13): RED = never serve (allergies, intolerances,
+ * food–medicine interactions); AMBER = limit (restricted items, and the dish
+ * words that clash with a health condition).
+ */
+export function foodChart(p: FoodProfile | null) {
+  if (!p) return { version: null, red: [], amber: [], allergies_declared: false, no_known_allergies: false, texture: null, diet_type: null, medical_diet_notes: null };
+  const red = [
+    ...((p.allergies as string[]) ?? []).map((item) => ({ label: 'Allergy', item })),
+    ...((p.intolerances as string[]) ?? []).map((item) => ({ label: 'Intolerance', item })),
+    ...((p.foodMedInteractions as string[]) ?? []).map((item) => ({ label: 'With medicine', item })),
+  ];
+  const amber = [
+    ...((p.restricted as string[]) ?? []).map((item) => ({ label: 'Restricted', item })),
+    ...((p.healthConditions as string[]) ?? [])
+      .filter((c) => HEALTH_CLASHES[c])
+      .map((c) => ({ label: words(c), item: `avoid ${HEALTH_CLASHES[c].slice(0, 6).join(', ')}` })),
+  ];
+  return {
+    version: p.version,
+    red,
+    amber,
+    allergies_declared: p.noKnownAllergies || ((p.allergies as string[]) ?? []).length > 0,
+    no_known_allergies: p.noKnownAllergies,
+    texture: p.texture,
+    diet_type: p.dietType,
+    medical_diet_notes: p.medicalDietNotes,
+  };
+}
 const upperList = (v: unknown) =>
   [...new Set((Array.isArray(v) ? v : v ? String(v).split(',') : []).map((x) => String(x).trim().toUpperCase().replace(/\s+/g, '_')).filter(Boolean))];
 const textList = (v: unknown) => [...new Set((Array.isArray(v) ? v : v ? String(v).split(',') : []).map((x) => String(x).trim()).filter(Boolean))];
@@ -93,6 +128,8 @@ export class CookService {
     private readonly access: CareAccessService,
     private readonly files: CareFilesService,
     private readonly catalog: MenuCatalogService,
+    private readonly settings: CareSettingsService,
+    @Inject(forwardRef(() => CarePlanService)) private readonly care: CarePlanService,
   ) {}
 
   // ── Food profile ──────────────────────────────────────────────────────────
@@ -111,12 +148,26 @@ export class CookService {
       family_size: p.familySize,
       notes: p.notes,
       meal_times: p.mealTimes,
+      texture: p.texture,
+      intolerances: p.intolerances,
+      food_med_interactions: p.foodMedInteractions,
+      restricted: p.restricted,
+      medical_diet_notes: p.medicalDietNotes,
+      no_known_allergies: p.noKnownAllergies,
     };
   }
 
   profileDto(p: FoodProfile | null) {
     if (!p) return null;
-    return { id: p.id, version: p.version, ...this.profileFields(p), changes: this.profileChanges(p), updated_at: p.updatedAt };
+    return {
+      id: p.id,
+      version: p.version,
+      ...this.profileFields(p),
+      allergies_declared_at: p.allergiesDeclaredAt,
+      changes: this.profileChanges(p),
+      updated_at: p.updatedAt,
+      updated_by_role: p.updatedByRole,
+    };
   }
 
   /** What differs from the version before, in words. */
@@ -127,7 +178,8 @@ export class CookService {
     const label: Record<string, string> = {
       diet_type: 'Diet', allergies: 'Allergies', spice_level: 'Spice level', salt: 'Salt', oil: 'Oil',
       health_conditions: 'Health', cuisines: 'Cuisines', dislikes: 'Dislikes', family_size: 'People', notes: 'Notes',
-      meal_times: 'Meal times',
+      meal_times: 'Meal times', texture: 'Texture', intolerances: 'Intolerances', food_med_interactions: 'With medicine',
+      restricted: 'Restricted', medical_diet_notes: 'Medical diet', no_known_allergies: 'No known allergies',
     };
     const show = (v: unknown) =>
       Array.isArray(v) ? (v.length ? v.join(', ') : '—')
@@ -145,9 +197,28 @@ export class CookService {
     return { profile: this.profileDto(p), feedback_suggestions: await this.suggestions(customer.id) };
   }
 
+  /** The client writes their own household's profile. */
   async saveProfile(userId: string, body: Record<string, unknown>) {
     const customer = await this.prisma.financeCustomer.findFirst({ where: { userId }, select: { id: true } });
     if (!customer) throw new BadRequestException('No client account is linked to this login.');
+    await this.saveProfileFor(customer.id, { id: userId, role: 'CLIENT' }, body);
+    return this.getProfileForClient(userId);
+  }
+
+  /** RM / BM / Admin write a household's profile (D1). The family is told. */
+  async saveProfileForRm(user: AuthUser, clientId: string, body: Record<string, unknown>) {
+    await this.access.assertClientScope(user, clientId);
+    const row = await this.saveProfileFor(clientId, { id: user.id, role: user.role }, body);
+    return { client_id: clientId, profile: this.profileDto(row), food_chart: foodChart(row) };
+  }
+
+  /**
+   * One profile per household; every change is a new version, so the staff
+   * must acknowledge the allergies again (care_allergy_acks is per version).
+   * Fields added for the food chart keep their value when the body leaves them
+   * out, so an older app saving the profile does not wipe what the RM set.
+   */
+  private async saveProfileFor(clientId: string, actor: { id: string; role: string }, body: Record<string, unknown>) {
     const diet = s(body.diet_type).toUpperCase();
     if (!DIETS.includes(diet)) throw new BadRequestException(`diet_type is required — one of ${DIETS.join(', ')}.`);
     const spice = body.spice_level === undefined || body.spice_level === null || body.spice_level === '' ? null : Number(body.spice_level);
@@ -168,10 +239,20 @@ export class CookService {
       const t = this.parseTime(v, `meal_times.${meal}`);
       if (t) mealTimes[meal] = t;
     }
+    const cur = await this.prisma.foodProfile.findUnique({ where: { clientId } });
+    const has = (k: string) => Object.prototype.hasOwnProperty.call(body, k);
+    const texture = has('texture') ? s(body.texture).toUpperCase() || null : cur?.texture ?? null;
+    if (texture && !TEXTURES.includes(texture)) throw new BadRequestException(`texture must be one of ${TEXTURES.join(', ')}.`);
+    const allergies = textList(body.allergies);
+    const nka = has('no_known_allergies') ? truthy(body.no_known_allergies) : (cur?.noKnownAllergies ?? false) && !allergies.length;
+    if (nka && allergies.length) throw new BadRequestException('List the allergies or tick "No known allergies", not both.');
+    if (!nka && !allergies.length && (await this.settings.get('allergy_required'))) {
+      throw new BadRequestException('Allergies are required: list them, or tick "No known allergies".');
+    }
     const data = {
       mealTimes: mealTimes as Prisma.InputJsonValue,
       dietType: diet,
-      allergies: textList(body.allergies) as Prisma.InputJsonValue,
+      allergies: allergies as Prisma.InputJsonValue,
       spiceLevel: spice,
       salt,
       oil,
@@ -180,24 +261,46 @@ export class CookService {
       dislikes: s(body.dislikes) || null,
       familySize: family,
       notes: s(body.notes) || null,
+      texture,
+      intolerances: (has('intolerances') ? textList(body.intolerances) : (cur?.intolerances ?? [])) as Prisma.InputJsonValue,
+      foodMedInteractions: (has('food_med_interactions') ? textList(body.food_med_interactions) : (cur?.foodMedInteractions ?? [])) as Prisma.InputJsonValue,
+      restricted: (has('restricted') ? textList(body.restricted) : (cur?.restricted ?? [])) as Prisma.InputJsonValue,
+      medicalDietNotes: has('medical_diet_notes') ? s(body.medical_diet_notes) || null : cur?.medicalDietNotes ?? null,
+      noKnownAllergies: nka,
     };
-    const cur = await this.prisma.foodProfile.findUnique({ where: { clientId: customer.id } });
+    // When the allergies were last declared: set on any change to them, cleared when undeclared.
+    const declared = nka || allergies.length > 0;
+    const allergyChanged = !cur || stableJson(cur.allergies) !== stableJson(allergies) || cur.noKnownAllergies !== nka;
+    const allergiesDeclaredAt = !declared ? null : allergyChanged ? new Date() : cur?.allergiesDeclaredAt ?? new Date();
+
     let row: FoodProfile;
     if (!cur) {
-      row = await this.prisma.foodProfile.create({ data: { ...data, clientId: customer.id, version: 1, updatedBy: userId } });
+      row = await this.prisma.foodProfile.create({
+        data: { ...data, clientId, version: 1, updatedBy: actor.id, updatedByRole: actor.role, allergiesDeclaredAt },
+      });
     } else {
       const before = this.profileFields(cur);
       const after = this.profileFields({ ...cur, ...data } as FoodProfile);
-      if (stableJson(before) === stableJson(after)) return this.getProfileForClient(userId);
+      if (stableJson(before) === stableJson(after)) return cur;
       row = await this.prisma.foodProfile.update({
         where: { id: cur.id },
-        data: { ...data, version: cur.version + 1, previous: before as Prisma.InputJsonValue, updatedBy: userId, updatedAt: new Date() },
+        data: {
+          ...data, version: cur.version + 1, previous: before as Prisma.InputJsonValue,
+          updatedBy: actor.id, updatedByRole: actor.role, allergiesDeclaredAt, updatedAt: new Date(),
+        },
       });
     }
-    // Every cook working for this household is told.
-    const cooks = await this.activeCookUsers(customer.id);
-    await this.access.notify(cooks, 'Food preferences updated', this.profileChanges(row).slice(0, 3).join(' · ') || 'Updated', 'FOOD_PROFILE_UPDATED', { food_profile_id: row.id, version: row.version });
-    return this.getProfileForClient(userId);
+    // Everyone cooking or caring here is told; they must read the chart again.
+    const changes = this.profileChanges(row).slice(0, 3).join(' · ') || 'Updated';
+    const staff = await this.access.householdStaffUsers(clientId);
+    await this.access.notify(staff, 'Food chart updated — please read', changes, 'FOOD_PROFILE_UPDATED', { food_profile_id: row.id, version: row.version, by_role: actor.role });
+    if (actor.role !== 'CLIENT') {
+      const client = await this.prisma.financeCustomer.findUnique({ where: { id: clientId }, select: { userId: true } });
+      await this.access.notify([client?.userId], 'Your food profile was updated by HomeGenny', changes, 'FOOD_PROFILE_UPDATED', { food_profile_id: row.id, version: row.version, by_role: actor.role });
+    }
+    // Meal times drive the caretaker's meal tasks.
+    await this.care.refreshMealTasks(clientId, actor).catch(() => undefined);
+    return row;
   }
 
   private async activeCookUsers(clientId: string): Promise<string[]> {
@@ -212,12 +315,52 @@ export class CookService {
     return staff.map((x) => x.userId).filter((x): x is string => !!x);
   }
 
-  /** The cook (or RM) reads the household profile through the placement. */
+  /** The cook, caretaker or RM reads the household profile and food chart through the placement. */
   async getProfileForPlacement(user: AuthUser, placementId: string) {
     const ctx = await this.access.resolve(user, placementId);
-    this.access.assertCook(ctx);
+    if (ctx.staff.series !== StaffSeries.COOK) this.access.assertCare(ctx);
     const p = await this.prisma.foodProfile.findUnique({ where: { clientId: ctx.client.id } });
-    return { placement_id: placementId, client: { id: ctx.client.id, name: ctx.client.customerName }, profile: this.profileDto(p) };
+    return {
+      placement_id: placementId,
+      series: ctx.staff.series,
+      client: { id: ctx.client.id, name: ctx.client.customerName },
+      profile: this.profileDto(p),
+      food_chart: foodChart(p),
+      allergy_ack_today: await this.allergyAckedToday(placementId, ctx.staff.id, p),
+    };
+  }
+
+  /** Did this staff member acknowledge the current food chart today? Nothing to acknowledge → true. */
+  async allergyAckedToday(placementId: string, staffId: string, p: FoodProfile | null) {
+    if (!p) return true;
+    const ack = await this.prisma.careAllergyAck.findFirst({
+      where: { placementId, staffId, ackDate: dbDate(istNow().date), profileVersion: p.version },
+      select: { id: true },
+    });
+    return !!ack;
+  }
+
+  /**
+   * The caretaker or cook confirms they read today's food chart (allergies
+   * first). Once a day, and again whenever the profile gets a new version.
+   */
+  async acknowledgeAllergies(user: AuthUser, body: Record<string, unknown>) {
+    const placementId = s(body.placement_id);
+    if (!placementId) throw new BadRequestException('placement_id is required.');
+    const ctx = await this.access.resolve(user, placementId, { write: true });
+    if (ctx.role !== 'STAFF') throw new BadRequestException('Only the caretaker or cook acknowledges the food chart.');
+    if (ctx.staff.series !== StaffSeries.COOK) this.access.assertCare(ctx);
+    const p = await this.prisma.foodProfile.findUnique({ where: { clientId: ctx.client.id } });
+    if (!p) throw new BadRequestException('This household has no food profile yet.');
+    const version = Number(body.profile_version);
+    if (version !== p.version) throw new ConflictException(`The food chart changed (now version ${p.version}). Read it again and acknowledge that version.`);
+    const ackDate = dbDate(istNow().date);
+    await this.prisma.careAllergyAck.upsert({
+      where: { placementId_staffId_ackDate_profileVersion: { placementId, staffId: ctx.staff.id, ackDate, profileVersion: version } },
+      update: {},
+      create: { placementId, staffId: ctx.staff.id, ackDate, profileVersion: version },
+    });
+    return { placement_id: placementId, profile_version: version, ack_date: istNow().date, acknowledged: true, food_chart: foodChart(p) };
   }
 
   // ── Menu ──────────────────────────────────────────────────────────────────
@@ -699,6 +842,12 @@ export class CookService {
     const ctx = await this.access.resolve(user, placementId, { write: true });
     if (ctx.role !== 'STAFF') throw new BadRequestException('Only the cook logs a meal.');
     this.access.assertCook(ctx);
+    if (await this.settings.get('allergy_required')) {
+      const p = await this.prisma.foodProfile.findUnique({ where: { clientId: ctx.client.id } });
+      if (!(await this.allergyAckedToday(placementId, ctx.staff.id, p))) {
+        throw new BadRequestException("Read today's food chart and acknowledge the allergies first.");
+      }
+    }
     const date = body.date ? parseDate(body.date) : istNow().date;
     assertLoggableDate(date);
     const meal = mealOf(body.meal);
@@ -827,6 +976,8 @@ export class CookService {
         placement_id: placement.id,
         client: { id: placement.clientId, name: client?.customerName ?? null, address: client?.address ?? null },
         food_profile: this.profileDto(profile),
+        food_chart: foodChart(profile),
+        allergy_ack_required: !(await this.allergyAckedToday(placement.id, staff.id, profile)),
         // In meal order, each with its time; a slot cleared by the client counts as no menu.
         meals: MEALS.map((meal) => {
           const m = menu.find((x) => x.meal === meal && ((x.dishes as unknown[]) ?? []).length > 0);
