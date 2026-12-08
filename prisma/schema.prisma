@@ -506,6 +506,10 @@ model Placement {
   clientInstructions     ClientInstruction[]
   clientInputAcks        ClientInputAck[]
   careFiles              CareFile[]
+  careTaskEvents         CareTaskEvent[]
+  careProofOverrides     CareProofOverride[]
+  careAllergyAcks        CareAllergyAck[]
+  careDailyScores        CareDailyScore[]
 
   @@map("placements")
 }
@@ -2661,6 +2665,8 @@ model CarePlan {
   /// What changed against the previous version, for the staff app to highlight.
   changes      Json       @default("[]")
   createdBy    String?    @map("created_by") @db.Uuid
+  /// CLIENT | RM | BM | ADMIN, whoever saved this version
+  createdByRole String?   @map("created_by_role") @db.VarChar(20)
   createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
   supersededAt DateTime?  @map("superseded_at") @db.Timestamptz(6)
   metadata     Json       @default("{}")
@@ -2675,9 +2681,10 @@ model CarePlan {
 model CareTask {
   id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   placementId   String    @map("placement_id") @db.Uuid
-  planId        String    @map("plan_id") @db.Uuid
+  /// Null for tasks that do not come from a care plan (MEAL, PATIENT_CHECKIN, NIGHT_CHECK)
+  planId        String?   @map("plan_id") @db.Uuid
   taskDate      DateTime  @map("task_date") @db.Date
-  /// MEDICATION | VITAL | ACTIVITY
+  /// MEDICATION | VITAL | ACTIVITY | MEAL | PATIENT_CHECKIN | NIGHT_CHECK
   sourceType    String    @map("source_type") @db.VarChar(20)
   sourceId      String    @map("source_id") @db.VarChar(64)
   title         String    @db.VarChar(255)
@@ -2693,13 +2700,34 @@ model CareTask {
   notes         String?
   notifiedAt    DateTime? @map("notified_at") @db.Timestamptz(6)
   photoFileIds  Json      @default("[]") @map("photo_file_ids")
+  /// The allowed time window for the proof (CARE_PROOF_PLAN.md §3.2)
+  windowStart   DateTime? @map("window_start") @db.Timestamptz(6)
+  windowEnd     DateTime? @map("window_end") @db.Timestamptz(6)
+  /// The staff saw the reminder
+  acknowledgedAt DateTime? @map("acknowledged_at") @db.Timestamptz(6)
+  reminderCount Int       @default(0) @map("reminder_count")
+  lastRemindedAt DateTime? @map("last_reminded_at") @db.Timestamptz(6)
+  /// Meals: FULL | PARTIAL | NOT_CONSUMED
+  consumption   String?   @db.VarChar(20)
+  /// NAUSEA | REFUSED | FASTING | OTHER
+  notConsumedReason String? @map("not_consumed_reason") @db.VarChar(20)
+  /// LATE | OUTSIDE_WINDOW | GPS_MISMATCH | PARTIAL_PROOF | MISSED | SKIPPED
+  flags         Json      @default("[]")
+  /// NONE | PENDING | APPROVED | ESCALATED | EXCEPTION
+  reviewStatus  String    @default("NONE") @map("review_status") @db.VarChar(20)
+  reviewedBy    String?   @map("reviewed_by") @db.Uuid
+  reviewedAt    DateTime? @map("reviewed_at") @db.Timestamptz(6)
+  reviewNote    String?   @map("review_note")
+  /// Server time of the Done call
+  submittedAt   DateTime? @map("submitted_at") @db.Timestamptz(6)
   createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt     DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
   placement     Placement @relation(fields: [placementId], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  plan          CarePlan  @relation(fields: [planId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+  plan          CarePlan? @relation(fields: [planId], references: [id], onDelete: Cascade, onUpdate: NoAction)
 
   @@unique([placementId, taskDate, sourceType, sourceId, scheduledTime], map: "care_tasks_placement_id_task_date_source_type_source_id_sch_key")
   @@index([placementId, taskDate], map: "idx_care_tasks_day")
+  @@index([status, windowEnd], map: "idx_care_tasks_status_window")
   @@map("care_tasks")
 }
 
@@ -2741,9 +2769,20 @@ model FoodProfile {
   notes            String?
   /// Default time per meal, e.g. { "BREAKFAST": "08:30", "LUNCH": "13:00" }
   mealTimes        Json     @default("{}") @map("meal_times")
+  /// SOFT | REGULAR | LIQUID
+  texture          String?  @db.VarChar(10)
+  intolerances     Json     @default("[]")
+  /// e.g. "Avoid grapefruit with BP medicine"
+  foodMedInteractions Json  @default("[]") @map("food_med_interactions")
+  /// Amber items on the staff food chart, e.g. "Low salt"
+  restricted       Json     @default("[]")
+  medicalDietNotes String?  @map("medical_diet_notes")
+  noKnownAllergies Boolean  @default(false) @map("no_known_allergies")
+  allergiesDeclaredAt DateTime? @map("allergies_declared_at") @db.Timestamptz(6)
   /// The version before this one, for the staff app to show what changed.
   previous         Json?
   updatedBy        String?  @map("updated_by") @db.Uuid
+  updatedByRole    String?  @map("updated_by_role") @db.VarChar(20)
   createdAt        DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt        DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
 
@@ -2875,7 +2914,7 @@ model ClientInputAck {
 model CareFile {
   id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   placementId  String    @map("placement_id") @db.Uuid
-  /// PHOTO | PRESCRIPTION | VOICE
+  /// PHOTO | PRESCRIPTION | VOICE | VIDEO
   kind         String    @db.VarChar(20)
   storageKey   String    @map("storage_key")
   mimeType     String    @map("mime_type") @db.VarChar(100)
@@ -2883,12 +2922,127 @@ model CareFile {
   originalName String?   @map("original_name") @db.VarChar(255)
   uploadedBy   String?   @map("uploaded_by") @db.Uuid
   uploadedRole String?   @map("uploaded_role") @db.VarChar(20)
+  /// Proof: the care task this file proves
+  taskId       String?   @map("task_id") @db.Uuid
+  /// MEDICINE | PATIENT | MEAL_BEFORE | MEAL_AFTER | READING | SETUP | MOBILITY | NIGHT | CHECKIN
+  tag          String?   @db.VarChar(20)
+  /// When the photo was taken, as the app reports it (EXIF / camera)
+  capturedAt   DateTime? @map("captured_at") @db.Timestamptz(6)
+  lat          Decimal?  @db.Decimal(9, 6)
+  lng          Decimal?  @db.Decimal(9, 6)
+  /// Metres from the client home when taken
+  distanceM    Int?      @map("distance_m")
+  /// Raw EXIF / device metadata as sent
+  deviceMeta   Json      @default("{}") @map("device_meta")
+  sha256       String?   @db.Char(64)
+  /// Server receive time; rows are append-only (trigger care_append_only_care_files)
   createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   placement    Placement @relation(fields: [placementId], references: [id], onDelete: Cascade, onUpdate: NoAction)
 
   @@index([placementId], map: "idx_care_files_placement")
+  @@index([placementId, createdAt(sort: Desc)], map: "idx_care_files_placement_created")
   @@map("care_files")
 }
+
+/// Append-only audit of every care task action (trigger care_append_only_care_task_events).
+/// No FK to care_tasks on purpose: the trail outlives a task removed by a plan change.
+model CareTaskEvent {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  taskId      String    @map("task_id") @db.Uuid
+  placementId String    @map("placement_id") @db.Uuid
+  /// CREATED | REMINDED | ACKED | DONE | SKIPPED | MISSED | FLAGGED | REVIEWED | ESCALATED | REMOVED
+  event       String    @db.VarChar(20)
+  actorId     String?   @map("actor_id") @db.Uuid
+  actorRole   String?   @map("actor_role") @db.VarChar(20)
+  payload     Json      @default("{}")
+  at          DateTime  @default(now()) @db.Timestamptz(6)
+  placement   Placement @relation(fields: [placementId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([taskId, at], map: "idx_care_task_events_task")
+  @@index([placementId, at(sort: Desc)], map: "idx_care_task_events_placement")
+  @@map("care_task_events")
+}
+
+/// Extra proof the RM requires for one placement, on top of the system rule.
+/// Partial index idx_care_proof_overrides_placement (WHERE active) lives in the migration only.
+model CareProofOverride {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  placementId String    @map("placement_id") @db.Uuid
+  taskType    String    @map("task_type") @db.VarChar(20)
+  extraPhotos Int       @default(1) @map("extra_photos")
+  note        String?
+  active      Boolean   @default(true)
+  createdBy   String?   @map("created_by") @db.Uuid
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  placement   Placement @relation(fields: [placementId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@map("care_proof_overrides")
+}
+
+/// The staff read today's allergy warning for this version of the food profile.
+model CareAllergyAck {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  placementId    String    @map("placement_id") @db.Uuid
+  staffId        String    @map("staff_id") @db.Uuid
+  ackDate        DateTime  @map("ack_date") @db.Date
+  profileVersion Int       @map("profile_version")
+  ackedAt        DateTime  @default(now()) @map("acked_at") @db.Timestamptz(6)
+  placement      Placement @relation(fields: [placementId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@unique([placementId, staffId, ackDate, profileVersion], map: "care_allergy_acks_uniq")
+  @@map("care_allergy_acks")
+}
+
+/// Task completion score per staff per placement per day (frozen at 00:30 IST for yesterday).
+model CareDailyScore {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  placementId   String    @map("placement_id") @db.Uuid
+  staffId       String    @map("staff_id") @db.Uuid
+  scoreDate     DateTime  @map("score_date") @db.Date
+  scheduled     Int       @default(0)
+  doneWithProof Int       @default(0) @map("done_with_proof")
+  missed        Int       @default(0)
+  skipped       Int       @default(0)
+  excepted      Int       @default(0)
+  flagged       Int       @default(0)
+  score         Decimal?  @db.Decimal(5, 2)
+  frozen        Boolean   @default(false)
+  escalatedAt   DateTime? @map("escalated_at") @db.Timestamptz(6)
+  updatedAt     DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  placement     Placement @relation(fields: [placementId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@unique([placementId, staffId, scoreDate], map: "care_daily_scores_uniq")
+  @@index([staffId, scoreDate(sort: Desc)], map: "idx_care_daily_scores_staff")
+  @@map("care_daily_scores")
+}
+
+/// FCM tokens, one per app install. Partial index idx_device_tokens_user (WHERE revoked_at IS NULL) lives in the migration only.
+model DeviceToken {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  token      String    @unique(map: "device_tokens_token_key")
+  platform   String?   @db.VarChar(10)
+  appVersion String?   @map("app_version") @db.VarChar(30)
+  lastSeenAt DateTime  @default(now()) @map("last_seen_at") @db.Timestamptz(6)
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("device_tokens")
+}
+
+/// Who changed which care.* setting, append-only (trigger care_append_only_care_settings_log).
+model CareSettingsLog {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  key       String   @db.VarChar(100)
+  oldValue  Json?    @map("old_value")
+  newValue  Json     @map("new_value")
+  changedBy String?  @map("changed_by") @db.Uuid
+  changedAt DateTime @default(now()) @map("changed_at") @db.Timestamptz(6)
+
+  @@index([changedAt(sort: Desc)], map: "idx_care_settings_log_at")
+  @@map("care_settings_log")
+}
+
 
 // ── Client menu: dish list + weekly template ────────────────────────────────
 // docs/MENU_TRACKING_REQUEST_CHANGES_PLAN.md; tables made by

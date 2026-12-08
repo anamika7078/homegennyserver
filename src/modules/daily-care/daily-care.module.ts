@@ -8,7 +8,10 @@ import { InstructionsService } from './instructions.service';
 import { ClientUpdatesService } from './client-updates.service';
 import { MenuCatalogService } from './menu-catalog.service';
 import { CheckinsService } from './checkins.service';
+import { CareSettingsService } from './care-settings.service';
+import { CareEventsService } from './care-events.service';
 import {
+  AdminCareSettingsController,
   CareFilesController,
   ClientCareController,
   DishesController,
@@ -18,11 +21,11 @@ import {
   StaffCareController,
 } from './daily-care.controller';
 
-/** Phases C–E of docs/CLIENT_REQUESTS_AND_DAILY_CARE_PLAN.md. */
+/** Phases C–E of docs/CLIENT_REQUESTS_AND_DAILY_CARE_PLAN.md, and CARE_PROOF_PLAN.md. */
 @Module({
   imports: [RightToRefuseModule],
-  controllers: [PlacementCareController, CareFilesController, ClientCareController, StaffCareController, RmCareController, DishesController, RmCheckinsController],
-  providers: [CareAccessService, CareFilesService, CarePlanService, CookService, InstructionsService, ClientUpdatesService, MenuCatalogService, CheckinsService],
-  exports: [CareAccessService, CookService, CarePlanService],
+  controllers: [AdminCareSettingsController, PlacementCareController, CareFilesController, ClientCareController, StaffCareController, RmCareController, DishesController, RmCheckinsController],
+  providers: [CareAccessService, CareFilesService, CarePlanService, CookService, InstructionsService, ClientUpdatesService, MenuCatalogService, CheckinsService, CareSettingsService, CareEventsService],
+  exports: [CareAccessService, CookService, CarePlanService, CareSettingsService, CareEventsService],
 })
 export class DailyCareModule {}

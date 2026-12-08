@@ -20,6 +20,7 @@ import {
   stableJson,
 } from './care-access.service';
 import { CareFilesService } from './care-files.service';
+import { CareEventsService } from './care-events.service';
 
 /**
  * Phase C — the client's care plan for a caretaker, and the caretaker's day.
@@ -74,6 +75,7 @@ export class CarePlanService {
     private readonly prisma: PrismaService,
     private readonly access: CareAccessService,
     private readonly files: CareFilesService,
+    private readonly events: CareEventsService,
   ) {}
 
   // ── Plan ──────────────────────────────────────────────────────────────────
@@ -287,7 +289,7 @@ export class CarePlanService {
     const parsed = await this.parsePlan({ series: ctx.staff.series, placementId }, body, prev);
     const changes = this.diff(prev, parsed);
     if (prev && !changes.length) return this.getPlan(user, placementId);
-    await this.writeVersion(ctx, parsed, changes, user.id);
+    await this.writeVersion(ctx, parsed, changes, user.id, ctx.role);
     return this.getPlan(user, placementId);
   }
 
@@ -310,7 +312,8 @@ export class CarePlanService {
     if (existing) return null;
     const parsed = await this.parsePlan({ series: ctx.staff.series, placementId }, careNeeds, null);
     const changes = [{ type: 'CREATED', text: 'Care plan from your booking' }];
-    return this.writeVersion(ctx, parsed, changes, actorId);
+    // The care needs are the client's own words from the booking.
+    return this.writeVersion(ctx, parsed, changes, actorId, 'CLIENT');
   }
 
   private async writeVersion(
@@ -318,6 +321,7 @@ export class CarePlanService {
     parsed: Awaited<ReturnType<CarePlanService['parsePlan']>>,
     changes: { type: string; text: string; medical?: boolean }[],
     actorId: string | null,
+    actorRole: string,
   ) {
     const placementId = ctx.placement.id;
     const created = await this.prisma.$transaction(async (tx) => {
@@ -341,6 +345,7 @@ export class CarePlanService {
           donts: parsed.donts,
           changes: changes as unknown as Prisma.InputJsonValue,
           createdBy: actorId,
+          createdByRole: actorRole,
           metadata: { medical_change: changes.some((c) => c.medical) } as Prisma.InputJsonValue,
         },
       });
@@ -348,9 +353,13 @@ export class CarePlanService {
 
     // Today's not-yet-done ticks move to the new plan; done ones stay as they were.
     const today = istNow().date;
-    await this.prisma.careTask.deleteMany({
-      where: { placementId, taskDate: { gte: dbDate(today) }, status: 'PENDING', planId: { not: created.id } },
-    });
+    const stale = { placementId, taskDate: { gte: dbDate(today) }, status: 'PENDING', planId: { not: created.id } };
+    const removed = await this.prisma.careTask.findMany({ where: stale, select: { id: true, title: true, scheduledTime: true } });
+    await this.prisma.careTask.deleteMany({ where: { id: { in: removed.map((t) => t.id) } } });
+    await this.events.logMany(removed.map((t) => ({
+      taskId: t.id, placementId, event: 'REMOVED' as const, actorId, actorRole,
+      payload: { reason: 'PLAN_CHANGED', new_plan_version: created.version, title: t.title, time: t.scheduledTime },
+    })));
     await this.ensureTasks(created, today);
 
     await this.access.notify(
@@ -380,19 +389,29 @@ export class CarePlanService {
     for (const a of plan.activities as Activity[]) {
       for (const t of a.times) rows.push({ ...base, sourceType: 'ACTIVITY', sourceId: a.id, scheduledTime: t, title: `${a.title}${a.duration_min ? ` (${a.duration_min} min)` : ''}`.slice(0, 255) });
     }
-    if (rows.length) await this.prisma.careTask.createMany({ data: rows, skipDuplicates: true });
+    if (!rows.length) return;
+    const made = await this.prisma.careTask.createManyAndReturn({ data: rows, skipDuplicates: true, select: { id: true, sourceType: true, scheduledTime: true } });
+    await this.events.logMany(made.map((t) => ({
+      taskId: t.id, placementId: plan.placementId, event: 'CREATED' as const, actorRole: 'SYSTEM',
+      payload: { source_type: t.sourceType, time: t.scheduledTime, plan_version: plan.version },
+    })));
   }
 
   /** PENDING past its grace time → MISSED. Earlier days are entirely closed. */
   private async markMissed(placementId?: string) {
     const now = istNow();
     const where = placementId ? Prisma.sql`AND placement_id = ${placementId}::uuid` : Prisma.empty;
-    await this.prisma.$executeRaw`
+    const missed = await this.prisma.$queryRaw<{ id: string; placement_id: string; scheduled_time: string }[]>`
       UPDATE care_tasks SET status = 'MISSED', updated_at = NOW()
        WHERE status = 'PENDING' ${where}
          AND (task_date < ${dbDate(now.date)}::date
               OR (task_date = ${dbDate(now.date)}::date
-                  AND (split_part(scheduled_time, ':', 1)::int * 60 + split_part(scheduled_time, ':', 2)::int) + ${MISSED_AFTER_MIN} < ${now.minutes}))`;
+                  AND (split_part(scheduled_time, ':', 1)::int * 60 + split_part(scheduled_time, ':', 2)::int) + ${MISSED_AFTER_MIN} < ${now.minutes}))
+       RETURNING id, placement_id, scheduled_time`;
+    await this.events.logMany(missed.map((t) => ({
+      taskId: t.id, placementId: t.placement_id, event: 'MISSED' as const, actorRole: 'SYSTEM',
+      payload: { time: t.scheduled_time, grace_min: MISSED_AFTER_MIN },
+    })));
   }
 
   private taskDto(t: CareTask, plan?: CarePlan | null) {
@@ -436,7 +455,7 @@ export class CarePlanService {
       this.prisma.dailyCareReport.findUnique({ where: { placementId_reportDate: { placementId, reportDate: dbDate(d) } } }),
     ]);
     const plans = new Map<string, CarePlan>();
-    for (const id of new Set(tasks.map((t) => t.planId))) {
+    for (const id of new Set(tasks.map((t) => t.planId).filter((x): x is string => !!x))) {
       const p = id === plan?.id ? plan : await this.prisma.carePlan.findUnique({ where: { id } });
       if (p) plans.set(id, p);
     }
@@ -455,7 +474,7 @@ export class CarePlanService {
         out_of_range: tasks.filter((t) => t.outOfRange).length,
         adherence_pct: due ? Math.round((count('DONE') / due) * 100) : null,
       },
-      tasks: tasks.map((t) => this.taskDto(t, plans.get(t.planId))),
+      tasks: tasks.map((t) => this.taskDto(t, t.planId ? plans.get(t.planId) : null)),
       report: report ? this.reportDto(report) : null,
     };
   }
@@ -521,7 +540,7 @@ export class CarePlanService {
     let critical = false;
     let readingText = '';
     if (task.sourceType === 'VITAL') {
-      const plan = await this.prisma.carePlan.findUnique({ where: { id: task.planId } });
+      const plan = task.planId ? await this.prisma.carePlan.findUnique({ where: { id: task.planId } }) : null;
       const v = (plan?.vitals as Vital[] | undefined)?.find((x) => x.id === task.sourceId);
       const raw = (typeof body.value === 'string' ? JSON.parse(body.value) : body.value ?? {}) as Record<string, unknown>;
       if (v?.type === 'BP') {
@@ -584,18 +603,26 @@ export class CarePlanService {
         { placement_id: ctx.placement.id, task_id: task.id, severity },
       );
     }
-    const plan = await this.prisma.carePlan.findUnique({ where: { id: updated.planId } });
+    await this.events.log({
+      taskId: task.id, placementId: ctx.placement.id, event: 'DONE', actorId: user.id, actorRole: 'STAFF',
+      payload: { photo_file_ids: photos, late, out_of_range: outOfRange, ...(value ? { value } : {}) },
+    });
+    const plan = updated.planId ? await this.prisma.carePlan.findUnique({ where: { id: updated.planId } }) : null;
     return this.taskDto(updated, plan);
   }
 
   async skip(user: AuthUser, taskId: string, body: Record<string, unknown>) {
-    const { task } = await this.taskForStaff(user, taskId);
+    const { task, ctx } = await this.taskForStaff(user, taskId);
     if (task.status === 'DONE') throw new BadRequestException('Already done.');
     const reason = String(body.reason ?? '').trim();
     if (!reason) throw new BadRequestException('Say why it was skipped — the family sees this.');
     const updated = await this.prisma.careTask.update({
       where: { id: task.id },
       data: { status: 'SKIPPED', skipReason: reason, updatedAt: new Date() },
+    });
+    await this.events.log({
+      taskId: task.id, placementId: ctx.placement.id, event: 'SKIPPED', actorId: user.id, actorRole: 'STAFF',
+      payload: { reason, previous_status: task.status },
     });
     return this.taskDto(updated);
   }

@@ -32,6 +32,8 @@
     "test:series": "node scratch/_live_test_series_phase_a.js",
     "test:registration": "node scratch/_live_test_mobile_only_registration.js",
     "test:snapshot": "node scratch/_live_test_staff_snapshot.js",
+    "test:proof": "node scratch/_live_test_care_proof.js",
+    "migrate:care-proof": "node scratch/_care_proof_migration.js",
     "test:onboarding": "node scratch/_live_test_onboarding.js",
     "migrate:snapshot": "node scratch/_snapshot_shift_start_migration.js",
     "migrate:registration": "node scratch/_mobile_only_registration_migration.js",

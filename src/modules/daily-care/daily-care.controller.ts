@@ -15,6 +15,7 @@ import { CareFilesService } from './care-files.service';
 import { ClientUpdatesService } from './client-updates.service';
 import { MenuCatalogService } from './menu-catalog.service';
 import { CheckinsService } from './checkins.service';
+import { CareSettingsService } from './care-settings.service';
 
 type Req = { user: AuthUser };
 const ALL = [UserRole.CLIENT, UserRole.STAFF, UserRole.RM, UserRole.BM, UserRole.ADMIN];
@@ -413,5 +414,27 @@ export class RmCheckinsController {
   @ApiOperation({ summary: 'Set the home of a client on the map: { lat, lng }' })
   setHome(@Req() req: Req, @Param('id') id: string, @Body() body: Record<string, unknown>) {
     return this.checkins.setClientHome(req.user, id, body);
+  }
+}
+
+/** Admin: the care.* switches and numbers (CARE_PROOF_PLAN.md §3.1, D14). */
+@ApiTags('Admin', 'Daily Care')
+@ApiBearerAuth()
+@Roles(UserRole.ADMIN)
+@Controller({ path: 'admin/care-settings', version: '1' })
+export class AdminCareSettingsController {
+  constructor(private readonly settings: CareSettingsService) {}
+
+  @Get()
+  @ApiOperation({ summary: 'Every care setting with its label, current value and default, plus the last 50 changes' })
+  get() {
+    return this.settings.forAdmin();
+  }
+
+  @Put()
+  @ApiOperation({ summary: 'Change some settings: { proof_required: true, gps_radius_m: 250, ... }. Each change is logged.' })
+  @ApiBody({ schema: { type: 'object', example: { proof_required: false, missed_after_min: 30 } } })
+  update(@Req() req: Req, @Body() body: Record<string, unknown>) {
+    return this.settings.update(req.user, body);
   }
 }
