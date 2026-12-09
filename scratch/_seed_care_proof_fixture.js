@@ -29,7 +29,12 @@ async function remove(c, s) {
     // Placement delete cascades through care plans, tasks, events, files, scores.
     await c.query(`DELETE FROM placements WHERE id = ANY($1::uuid[])`, [placements]);
   }
-  for (const id of s.staff ?? []) await c.query(`DELETE FROM staff_applicants WHERE id = $1`, [id]).catch((e) => console.log('  staff:', e.message));
+  for (const id of s.staff ?? []) {
+    // A suite that onboarded a fixture caretaker leaves append-only pipeline_events
+    // pointing at it: then the row is soft-deleted, which hides it everywhere.
+    await c.query(`DELETE FROM staff_applicants WHERE id = $1`, [id])
+      .catch(() => c.query(`UPDATE staff_applicants SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1`, [id]));
+  }
   for (const cl of s.clients ?? []) {
     await c.query(`DELETE FROM food_profiles WHERE client_id = $1`, [cl.id]).catch(() => {});
     await c.query(`DELETE FROM finance_customers WHERE id = $1`, [cl.id]).catch((e) => console.log('  client:', e.message));
@@ -63,6 +68,9 @@ Care proof fixture (local)
   staff page http://localhost:3000/rm/care/staff/${s.carer.staff_id}
 
 Play the caretaker with: node scratch/_staff_app_sim.js today
+
+Remove the fixture (--reset) before running the npm test suites: its RM and
+caretakers are the newest of their kind, and test:hr onboards the newest S5 staff.
 `);
 }
 
@@ -102,8 +110,10 @@ async function main() {
 
     const { rows: [rm2] } = await c.query(
       `INSERT INTO users (id, role, full_name, phone, password_hash, is_active, branch_id, updated_at)
-       VALUES (gen_random_uuid(), 'RM', 'Second RM (test)', $1, $2, true, $3, NOW()) RETURNING id`,
-      [`85${tag}20`, hash, branch],
+       VALUES (gen_random_uuid(), 'RM', 'Second RM (test)', $1, $2, true, NULL, NOW()) RETURNING id`,
+      // No branch: an RM with no access here, who never takes the branch's
+      // auto-assigned staff requests (that would break test:requests / test:booking).
+      [`85${tag}20`, hash],
     );
     s.users.push(rm2.id);
     s.rm2 = { id: rm2.id, phone: `85${tag}20` };
