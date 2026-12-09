@@ -18,6 +18,7 @@ trimmed where marked `…`.
 | 9 | Food profile: new fields | Client | ✅ Ready |
 | 10 | Proof gallery, daily summary, score, audit trail, weekly PDF | Client | ✅ Ready |
 | 11 | Screen checklist | Both | — |
+| 12 | Testing the whole system, end to end | All | ✅ Server ready |
 
 **Common rules (same as earlier briefs)**
 - All app text is English. Labels and messages here are the exact text to show.
@@ -484,5 +485,101 @@ On `CARE_DOSE_MISSED` show a red banner on the home card: "Medicine dose missed:
 - [ ] Audit trail (§10.4), weekly PDF download (§10.5)
 - [ ] Missed-dose banner (§10.6)
 - [ ] Register / remove the FCM token (§1.1)
+
+## 12. Testing the whole system, end to end
+
+The backend and the RM web screens are live on **https://homegenny.com** (API base `https://homegenny.com/api/v1`).
+Test the new app builds against this server. Both switches (§0) are **off** there.
+
+### 12.1 What you need
+
+| Who | Where | Account |
+|---|---|---|
+| Client (family) | client app | a test client login: ask the backend team |
+| Caretaker | staff app | a test caretaker **placed with that client** (active placement, check-in allowed): ask the backend team |
+| RM | web, https://homegenny.com → **Daily Care** | the RM of that client: ask the backend team |
+| Admin | web → **Care Settings** | only the backend team switches settings on this server |
+
+Use a test household only. Do not use a real client: the family gets the pushes and the daily summary.
+
+Before you start, as the client (or the RM on the web, Daily Care → the household → **Edit plan**):
+- Care plan: one medicine about 30 minutes from now (§8), one vital reading, one meal.
+- Food profile: one allergy, e.g. peanuts (§9).
+
+**Push:** the server has no Firebase key yet, so `POST /me/device-token` returns `push_enabled: false` and no push reaches the phone.
+Every message still appears in the in-app notification list, so test the screens from there. Send the backend team the
+Firebase service-account JSON (§1.1); after that, repeat the push rows below (✉).
+
+### 12.2 One full day, step by step
+
+Do the steps in order. "Check" is what you should see. If a check fails, note the step number, the time, and the
+`message.message` the server returned.
+
+| # | Who / where | Do | Check |
+|---|---|---|---|
+| 1 | Staff app | Log in, register the device token (§1.1) | Response `{ push_enabled: false }` for now. No error. |
+| 2 | Staff app | Check in at the client home (§6) | The response has `patient_checkin_task_id`. A **Photo of the patient** task is in today's list. |
+| 3 | Staff app | Take the patient photo with the in-app camera, upload, Mark Done | Task `DONE`. No flags. The photo shows as a thumbnail on the card. |
+| 4 | Staff app | Open today's checklist (§2) | Medicine, reading and meal are there, each with its window text and proof checklist. On a 24-hour duty or night shift, night checks too (22:00 to 06:00). |
+| 5 | Staff app ✉ | Wait for the medicine time | Reminder in the notification list (✉ push), repeating every 5 min. Tap **Seen** → `/ack`. The repeats stop. |
+| 6 | Staff app | Medicine: take the medicine photo, upload, Mark Done (§3, §4.1) | Task `DONE`, `proof.missing` empty, no flags. |
+| 7 | Staff app | Meal: open it | Full-screen food-safety warning with the allergy. Tap **I have read and understood** (§5). |
+| 8 | Staff app | Meal: before photo, after photo, **Partial**, Mark Done | Task `DONE`, consumption `PARTIAL`. |
+| 9 | Staff app | Vital: enter the BP value and its photo, Mark Done | Task `DONE`, the value is saved on the task. |
+| 10 | Staff app | Skip one task with a reason (§4.2) | Task `SKIPPED`, `review_status: PENDING`. |
+| 11 | Staff app | Mark one task done **without** its photo | Accepted (the switch is off). The task has the `PARTIAL_PROOF` flag. |
+| 12 | Staff app | Leave one medicine untouched for 30 minutes after its time | Task `MISSED`. The client and the RM get **Dose missed** (✉). |
+| 13 | Client app | Proof gallery for today (§10.1) | Every photo from steps 3–9, grouped by task, with time and flags. |
+| 14 | Client app | Missed-dose banner (§10.6) | Shows the dose from step 12. |
+| 15 | RM web | **Daily Care** | The household shows a score for today and the last 7 days, and its alerts. |
+| 16 | RM web | **Daily Care → Proof Review** | The skip (step 10) and the partial proof (step 11) are waiting. Approve one; mark the other **Exception** with a note. |
+| 17 | RM web | Open the household | The score card changes after step 16 (an Exception leaves the score). The audit trail lists every step above. **Staff accountability** opens the caretaker's page. |
+| 18 | Staff app | My score (§7) | Today's score and counts match the RM's view. |
+| 19 | Client app | Score (§10.3), audit trail (§10.4) | Same numbers and steps as the RM sees. |
+| 20 | Client app | Weekly audit PDF (§10.5) | A PDF downloads: one page per day, with photos. |
+| 21 | Client app ✉ | At 21:00 IST | **Daily summary** in the notification list (✉ push); the summary card shows the same totals (§10.2). |
+
+**Score check:** score = tasks done with proof ÷ (tasks closed − Exceptions) × 100. A late task, a skipped task, a missed task and
+a done-without-photo task all count against it until the RM approves or marks an Exception.
+
+### 12.3 Photo rules to test (step 6, on another task)
+
+| Do | Expected |
+|---|---|
+| Upload a photo taken more than 5 minutes ago (old `captured_at`) | Refused: `Photo time does not match the server's. …` |
+| Upload before the task's window opens | Refused |
+| Upload after the window closes | Accepted, flag `OUTSIDE_WINDOW` |
+| Upload with location more than 200 m from the home | Accepted, flag `GPS_MISMATCH` |
+| Upload with location off | Accepted, flag `GPS_MISMATCH` |
+| Upload a photo over 2 MB | Refused: `The photo is over 2 MB — compress it before uploading.` |
+| Mark a `MISSED` task done | Accepted, flag `LATE` |
+| Upload for a task that is already done | Refused: `This task is already done.` |
+| Upload with a `task_id` from another household | Refused: `task_id is not a task of this placement.` |
+
+Weak network: the 5-minute rule uses the phone's capture time. Upload right after taking the photo (§3.1). If uploads are
+refused in homes with poor signal, tell the backend team: the limit is a setting.
+
+### 12.4 With the switches on (only with the backend team)
+
+The switches apply to **every caretaker and client on the server**, not only to the test household. They go on for a
+short test window agreed with the backend team, and back off right after, until the release date.
+
+| Switch | Do | Expected |
+|---|---|---|
+| `proof_required` | Mark a task done without its photo | 400 `Proof missing: … Upload it with this task, then mark done.` |
+| `allergy_required` | Mark a meal done before acknowledging the food chart | 400 `Read today's food chart and acknowledge the allergies first.`; after **I have read and understood**, it goes through |
+| `allergy_required` | Client saves the food profile with no allergies and without "No known allergies" | Refused, with the server message |
+
+### 12.5 Next days
+
+| When | Check |
+|---|---|
+| Next morning | Yesterday's score is fixed (it no longer changes) in the staff app, client app and RM web. |
+| 3 days in a row under 80% (with `proof_required` on) | The RM gets one escalation for the caretaker. |
+
+The backend team can run the score refresh, the day-end freeze or the 21:00 summary on demand for a test date, so you do not
+have to wait. Ask them.
+
+---
 
 Questions: ask the backend team. Backend commits: care proof C0–C5 (`64a8277` … `a7054d1`) and later fixes on `main`.
