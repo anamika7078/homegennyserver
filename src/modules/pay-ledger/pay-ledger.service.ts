@@ -371,6 +371,8 @@ export class PayLedgerService {
       const a = await this.advanceFor(m, id);
       if (a.status !== 'PENDING') throw new BadRequestException(`This advance is ${a.status.toLowerCase()}.`);
       await m.query(`UPDATE pay_adjustments SET status = 'APPROVED', approved_by = $2, approved_at = NOW() WHERE id = $1`, [id, user.id]);
+      // WP4.1: the staff member hears it was approved, not only when it is paid.
+      await this.notifyStaff(m, a.staff_id, 'Advance approved', `Your advance request of ₹${Number(a.amount).toLocaleString('en-IN')} is approved. You will get a message when it is paid.`, 'ADVANCE_APPROVED', { advance_id: id });
       return { id, status: 'APPROVED' };
     });
   }

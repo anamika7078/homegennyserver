@@ -28,6 +28,7 @@ import {
 } from './branch-areas.config';
 import * as crypto from 'crypto';
 import { isStage25Enabled } from '../../common/config/active-series';
+import { alertStaff } from '../../common/notify/office-alert';
 
 // Spec (HomeGenny_StageDescriptions, S1 Series Differences): "branch-configurable
 // but typically" these amounts. Keyed on the raw StaffSeries enum, not the
@@ -1381,6 +1382,7 @@ export class RmService {
             notes: [day.notes, `Overtime ${hours} h recorded by the RM`].filter(Boolean).join(' · '),
           },
         });
+        await this.tellOvertime(body.staff_id, hours, body.date);
         return { ...updated, overtime_hours: Number(updated.overtimeHours ?? 0), staff_id: body.staff_id, date: body.date };
       }
     }
@@ -1425,6 +1427,7 @@ export class RmService {
       },
     });
 
+    if (Number(record.overtimeHours ?? 0) > 0) await this.tellOvertime(body.staff_id, Number(record.overtimeHours), body.date);
     return {
       id: record.id,
       staff_id: record.staffId,
@@ -1432,6 +1435,16 @@ export class RmService {
       status: record.status,
       overtime_hours: record.overtimeHours ? Number(record.overtimeHours) : null,
     };
+  }
+
+  /** WP4.1: the staff member sees the overtime the RM recorded for them. */
+  private async tellOvertime(staffId: string, hours: number, date: string) {
+    await alertStaff(this.prisma, staffId, {
+      title: 'Overtime recorded',
+      body: `Your RM recorded ${hours} h of overtime on ${new Date(`${date}T00:00:00Z`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' })}. It will be paid with your salary.`,
+      template: 'OVERTIME_RECORDED',
+      payload: { date, hours: String(hours) },
+    });
   }
 
   async previewAttendanceInvoice(user: AuthUser, staffId: string, month: number, year: number) {

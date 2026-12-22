@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction, IncidentType } from '@prisma/client';
 import { FileStorageService } from '../../common/storage/file-storage.service';
+import { alertClient } from '../../common/notify/office-alert';
 
 export const MAX_COMPLAINT_PHOTOS = 5;
 export const MAX_COMPLAINT_PHOTO_BYTES = 5 * 1024 * 1024;
@@ -268,6 +269,13 @@ export class IncidentsService {
       { resolution, resolvedAt: new Date() },
     );
     await this.closeEscalationLogs(id);
+    // WP4.1: the family hears the outcome of their complaint.
+    await alertClient(this.prisma, updated.clientId, {
+      title: 'Complaint resolved',
+      body: `"${updated.title}": ${String(resolution).trim()}`,
+      template: 'COMPLAINT_RESOLVED',
+      payload: { incident_id: updated.id },
+    });
     return updated;
   }
 
