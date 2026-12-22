@@ -57,3 +57,7 @@ scratch/_staff_tracking_samples.json
 
 # Care proof manual-test fixture: ids and test logins (scratch/_seed_care_proof_fixture.js).
 scratch/.care_proof_fixture.json
+
+# QA-fix suite outputs (local runs)
+scratch/_qafix_api_results.json
+scratch/_qafix_state.json

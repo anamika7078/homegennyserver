@@ -175,7 +175,8 @@ export class CareSettingsService {
   /** For the Admin screen: each setting with its label, value and default, plus recent changes. */
   async forAdmin() {
     const cur = await this.all();
-    const log = await this.prisma.careSettingsLog.findMany({ orderBy: { changedAt: 'desc' }, take: 50 });
+    // The same log also records app.* changes (AppConfigService); show only the care ones here.
+    const log = await this.prisma.careSettingsLog.findMany({ where: { key: { startsWith: 'care.' } }, orderBy: { changedAt: 'desc' }, take: 50 });
     const userIds = [...new Set(log.map((l) => l.changedBy).filter((x): x is string => !!x))];
     const users = userIds.length
       ? await this.prisma.user.findMany({ where: { id: { in: userIds } }, select: { id: true, fullName: true } })
