@@ -857,9 +857,13 @@ export class FinanceInvoiceService {
     if (rows.length) {
       const inv = rows[0];
       assertTransition(inv.status, to, inv.invoice_number);
-      await this.dataSource.query(
-        `UPDATE client_invoices SET status = $1 WHERE id = $2`, [to, id],
+      // Only from the status just read (QA R63, WP3.9): of two requests sent
+      // together, the second finds the status changed and is refused.
+      const done = await this.dataSource.query(
+        `UPDATE client_invoices SET status = $1 WHERE id = $2 AND status = $3 RETURNING id`, [to, id, inv.status],
       );
+      const changed = (Array.isArray(done[0]) ? done[0] : done) as unknown[];
+      if (!changed.length) throw new ConflictException(`${inv.invoice_number} was just changed by someone else — refresh to see it.`);
       return { id, from: inv.status, status: to, message: successMessage };
     }
 
@@ -1218,6 +1222,9 @@ export class FinanceInvoiceService {
       `A full breakdown, line by line and person by person, is available in your portal.\n\n` +
       `Thank you,\nHomeGenny`;
 
+    // Marked SENT first, guarded (WP3.9): a double press sends one email and
+    // one alert; the second press is refused before anything goes out.
+    const claimed = await this.transition(id, 'SENT', 'claimed');
     const channels: string[] = [];
 
     if (inv.email) {
@@ -1244,7 +1251,7 @@ export class FinanceInvoiceService {
     }
 
     const where = channels.join(' and ');
-    const result = await this.transition(id, 'SENT', `Invoice sent to ${where}`);
+    const result = { ...claimed, message: `Invoice sent to ${where}` };
     this.logger.log(`[INVOICE_SENT] ${inv.invoice_number} → ${where}`);
     return { ...result, sent_to: where, channels };
   }

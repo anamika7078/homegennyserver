@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
 import { PlacementStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
@@ -561,7 +561,22 @@ export class PlacementService {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(startRaw)) throw new BadRequestException('trial_start_date must be a date (YYYY-MM-DD).');
     const startDay = dbDate(startRaw);
 
-    const row = await this.prisma.placement.create({
+    // Checked again under a lock on the staff member (QA R25, WP3.9): two RMs
+    // placing the same person at the same moment both passed the checks above
+    // and both were placed. Now the second waits, sees the first, and is refused.
+    const row = await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'placement-staff:' + staffId}))`;
+      const live = await tx.placement.findMany({
+        where: { staffId, status: { in: [PlacementStatus.TRIAL, PlacementStatus.CONFIRMED] } },
+        select: { id: true, clientId: true, placementType: true },
+      });
+      if (live.some((x) => x.clientId === clientId)) {
+        throw new BadRequestException('This staff member was just placed with this client by someone else — refresh to see it.');
+      }
+      if (live.some((x) => x.placementType === 'PERMANENT') || (placementType === 'PERMANENT' && live.length)) {
+        throw new ConflictException('This staff member was just placed elsewhere by someone else — a permanent placement is their only one. Refresh to see it.');
+      }
+      return tx.placement.create({
       data: {
         staffId,
         clientId: String(data.client_id),
@@ -587,7 +602,7 @@ export class PlacementService {
         trialEndDate: data.trial_end_date ? new Date(String(data.trial_end_date)) : dbDate(addIstDays(startDay.toISOString().slice(0, 10), trialDays)),
       },
     });
-
+    });
     await this.prisma.deployment.create({
       data: {
         staffId: row.staffId,

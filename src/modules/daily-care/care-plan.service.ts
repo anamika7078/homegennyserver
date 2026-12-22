@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { CarePlan, CareTask, Prisma, StaffSeries } from '@prisma/client';
 import { randomUUID } from 'crypto';
@@ -1019,6 +1019,13 @@ export class CarePlanService {
     }
 
     const late = task.status === 'MISSED';
+    // Only from the status it was read in (QA R63, WP3.9): a done and a skip
+    // sent together, or a double tap, leave one result and one alert.
+    const claimed = await this.prisma.careTask.updateMany({
+      where: { id: task.id, status: task.status },
+      data: { status: 'DONE', updatedAt: new Date() },
+    });
+    if (!claimed.count) throw new ConflictException('This task was just updated — refresh to see it.');
     const updated = await this.prisma.careTask.update({
       where: { id: task.id },
       data: {
@@ -1093,11 +1100,14 @@ export class CarePlanService {
     if (task.status === 'DONE') throw new BadRequestException('Already done.');
     const reason = String(body.reason ?? '').trim();
     if (!reason) throw new BadRequestException('Say why it was skipped — the family sees this.');
-    const updated = await this.prisma.careTask.update({
-      where: { id: task.id },
+    // Guarded like done (WP3.9): the second of two actions is refused.
+    const claimed = await this.prisma.careTask.updateMany({
+      where: { id: task.id, status: task.status },
       // D6: every skip goes to the RM, who decides Exception (off the score) or not.
       data: { status: 'SKIPPED', skipReason: reason, ...(task.reviewStatus === 'NONE' || !task.reviewStatus ? { reviewStatus: 'PENDING' } : {}), updatedAt: new Date() },
     });
+    if (!claimed.count) throw new ConflictException('This task was just updated — refresh to see it.');
+    const updated = (await this.prisma.careTask.findUnique({ where: { id: task.id } }))!;
     await this.events.log({
       taskId: task.id, placementId: ctx.placement.id, event: 'SKIPPED', actorId: user.id, actorRole: 'STAFF',
       payload: { reason, previous_status: task.status },

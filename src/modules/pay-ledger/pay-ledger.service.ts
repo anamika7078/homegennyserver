@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { DataSource } from 'typeorm';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -306,12 +306,6 @@ export class PayLedgerService {
     if (!Number.isInteger(instalments) || instalments < 1 || instalments > 3) {
       throw new BadRequestException('Recovery is in one go or up to 3 instalments.');
     }
-    const open = await this.openAdvance(staffId);
-    if (open.requested > 0 || open.toRecover > 0) {
-      throw new BadRequestException(
-        `There is already an open advance (₹${(open.requested + open.toRecover).toLocaleString('en-IN')}). It has to be recovered first.`,
-      );
-    }
     const settings = await readPayLedgerSettings(this.dataSource);
     const earnings = await this.monthlyEarnings(staffId);
     if (!(earnings > 0)) throw new BadRequestException('No salary on record for this staff member, so no advance can be measured against it.');
@@ -321,11 +315,28 @@ export class PayLedgerService {
         `The most that can be advanced is ₹${cap.toLocaleString('en-IN')} (${settings.advanceCapPct}% of a month's ₹${earnings.toLocaleString('en-IN')}).`,
       );
     }
-    const [row] = await this.dataSource.query(
-      `INSERT INTO pay_adjustments (staff_id, amount, kind, status, reason, instalments, created_by)
-       VALUES ($1, $2, 'ADVANCE', 'PENDING', $3, $4, $5) RETURNING id, status`,
-      [staffId, amount, reason, instalments, user.id],
-    ) as { id: string; status: string }[];
+    // One open advance per staff member (QA R25, WP3.9): the check and the
+    // insert run under a lock on the staff member, so two requests sent at
+    // the same moment leave one advance, not two.
+    const row = await this.dataSource.transaction(async (m) => {
+      await m.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`advance:${staffId}`]);
+      const [open] = await m.query(
+        `SELECT COALESCE(SUM(amount) FILTER (WHERE kind = 'ADVANCE' AND status IN ('PENDING','APPROVED')), 0)::text AS requested,
+                COALESCE(SUM(amount) FILTER (WHERE kind = 'ADVANCE_RECOVERY' AND status = 'PENDING'), 0)::text AS to_recover
+           FROM pay_adjustments WHERE staff_id = $1::uuid AND NOT cap_exempt`,
+        [staffId],
+      ) as { requested: string; to_recover: string }[];
+      const owed = Number(open?.requested ?? 0) + Number(open?.to_recover ?? 0);
+      if (owed > 0) {
+        throw new ConflictException(`There is already an open advance (₹${owed.toLocaleString('en-IN')}). It has to be recovered first.`);
+      }
+      const [inserted] = await m.query(
+        `INSERT INTO pay_adjustments (staff_id, amount, kind, status, reason, instalments, created_by)
+         VALUES ($1, $2, 'ADVANCE', 'PENDING', $3, $4, $5) RETURNING id, status`,
+        [staffId, amount, reason, instalments, user.id],
+      ) as { id: string; status: string }[];
+      return inserted;
+    });
     this.logger.log(`[ADVANCE] ₹${amount} requested for staff ${staffId} by ${user.id}`);
     return { id: row.id, status: row.status, amount, instalments, cap, monthly_earnings: earnings };
   }
