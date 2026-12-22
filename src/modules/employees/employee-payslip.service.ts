@@ -4,6 +4,7 @@ import {
   buildWageRegister, EARNING_COMPONENTS, DEDUCTION_COMPONENTS, type WageConfigLike,
 } from '../../common/finance/wage-register.util';
 import PDFDocument = require('pdfkit');
+import { jobTitleFor } from '../../common/finance/service-lines.util';
 
 /**
  * Where a payslip row came from. HomeGenny grew three separate payroll paths
@@ -431,7 +432,7 @@ export class EmployeePayslipService {
   async renderPdf(employeeId: string, ref: string): Promise<{ buffer: Buffer; filename: string }> {
     const employee = await this.prisma.employee.findFirst({
       where: { id: employeeId, deletedAt: null },
-      include: { branch: true, category: true },
+      include: { branch: true, category: true, staffApplicant: { select: { series: true } } },
     });
     if (!employee) throw new NotFoundException(`Employee ${employeeId} not found`);
 
@@ -611,7 +612,7 @@ export class EmployeePayslipService {
       // The PF account is identified by the UAN; there is no separate PF number on file.
       pair('PF / UAN', ctx.uan ?? 'Not on file', left + col * 3, y, col);
       y += 12;
-      pair('DESGN. :', employee.designation ?? '-', left, y, col);
+      pair('DESGN. :', jobTitleFor(employee.staffApplicant?.series, employee.designation) || '-', left, y, col);
       pair('UNIT :', ctx.unitCode ? `${ctx.unitCode} - ${ctx.unitName}` : (ctx.unitName ?? 'HomeGenny'),
         left + col, y, col * 2);
       pair('STATUS :', STATUS_WORD[slip.status] ?? slip.status, left + col * 3, y, col);

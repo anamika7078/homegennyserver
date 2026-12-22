@@ -62,6 +62,8 @@ export class EmployeesRepository {
         include: {
           category: true,
           branch: true,
+          // For the one job title (WP3.12).
+          staffApplicant: { select: { series: true } },
         },
       }),
       this.prisma.employee.count({ where }),

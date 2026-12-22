@@ -17,14 +17,15 @@
 /** Designation as the client knows it, from the series the pipeline stores. */
 const DESIGNATION_BY_SERIES: Record<string, string> = {
   MAID: 'Maid',
-  UNSKILLED_CARE: 'Care Helper',
-  SKILLED_CARE: 'Caretaker',
+  // D8 (WP3.12): one job title everywhere, the service type itself.
+  UNSKILLED_CARE: 'Unskilled Caretaker',
+  SKILLED_CARE: 'Skilled Caretaker',
   DRIVER: 'Driver',
   COOK: 'Cook',
   // Short codes, which some callers still use. See the series dual-representation
   // note in the pipeline FSM.
-  UC: 'Care Helper',
-  SC: 'Caretaker',
+  UC: 'Unskilled Caretaker',
+  SC: 'Skilled Caretaker',
   DR: 'Driver',
   CK: 'Cook',
 };
@@ -32,6 +33,18 @@ const DESIGNATION_BY_SERIES: Record<string, string> = {
 export function designationFor(series: string | null | undefined): string {
   const key = String(series ?? '').trim().toUpperCase();
   return DESIGNATION_BY_SERIES[key] ?? 'Staff';
+}
+
+/**
+ * The one job title a person shows under (D8, WP3.12). Field staff carry the
+ * service type they were hired for, on the invoice, payslip, muster roll and
+ * HR screens alike; HR's free-text title is only a note beside it. Office
+ * employees have no series, so their HR title is the title.
+ */
+export function jobTitleFor(series: string | null | undefined, hrTitle?: string | null): string {
+  const key = String(series ?? '').trim().toUpperCase();
+  if (key && DESIGNATION_BY_SERIES[key]) return DESIGNATION_BY_SERIES[key];
+  return (hrTitle ?? '').trim() || designationFor(series);
 }
 
 /** One staff member's contribution to the invoice, as stored. */

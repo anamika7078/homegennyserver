@@ -13,6 +13,19 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { EmployeesService } from './employees.service';
+import { jobTitleFor } from '../../common/finance/service-lines.util';
+
+/**
+ * D8 (WP3.12): a field employee shows under the service type they were hired
+ * for. HR's own free-text title stays on the record and comes back as
+ * designationNote when it says something different.
+ */
+function withJobTitle<T extends { designation?: string | null; staffApplicant?: { series?: string | null } | null }>(e: T) {
+  if (!e) return e;
+  const title = jobTitleFor(e.staffApplicant?.series, e.designation);
+  const hr = (e.designation ?? '').trim();
+  return { ...e, designation: title, designationNote: hr && hr !== title ? hr : null };
+}
 import {
   EmployeeOnboardingService,
   OnboardFromPipelineDto,
@@ -42,7 +55,8 @@ export class EmployeesController {
   @Roles(UserRole.HR, UserRole.ADMIN, UserRole.RM, UserRole.BM, UserRole.TRAINER, UserRole.FINANCE)
   @ApiOperation({ summary: 'Get all employees (search, filters, paginate)' })
   async findAll(@Query() query: any) {
-    return this.service.findAll(query);
+    const result = await this.service.findAll(query);
+    return { ...result, items: result.items.map((e: any) => withJobTitle(e)) };
   }
 
   @Get('branches')
@@ -70,7 +84,7 @@ export class EmployeesController {
       fullName: e.fullName,
       mobile: e.mobile,
       department: e.department,
-      designation: e.designation,
+      designation: withJobTitle(e).designation,
       branchId: e.branchId,
     }));
   }
@@ -141,7 +155,7 @@ export class EmployeesController {
   @Roles(UserRole.HR, UserRole.ADMIN, UserRole.RM, UserRole.BM, UserRole.TRAINER, UserRole.FINANCE)
   @ApiOperation({ summary: 'Get employee details by ID' })
   async findOne(@Param('id') id: string) {
-    return this.service.findOne(id);
+    return withJobTitle(await this.service.findOne(id));
   }
 
   @Post()
@@ -181,7 +195,7 @@ export class EmployeesController {
       branchId: body.branchId,
       password: body.password,
     });
-    return this.service.findOne(employee.id);
+    return withJobTitle(await this.service.findOne(employee.id));
   }
 
   @Put(':id')

@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { FileStorageService } from '../../common/storage/file-storage.service';
 import { readSupplierSettings } from '../../common/finance/supplier-settings';
-import { designationFor } from '../../common/finance/service-lines.util';
+import { jobTitleFor } from '../../common/finance/service-lines.util';
 
 type Actor = { id: string; role: string };
 
@@ -150,7 +150,7 @@ export class MusterRollService {
         placement_id: p.id,
         staff_id: p.staff_id,
         code: p.staff_code,
-        rank: p.designation || designationFor(p.series),
+        rank: jobTitleFor(p.series, p.designation),
         name: p.full_name,
         father_or_husband_name: (meta.father_or_husband_name as string | undefined) ?? null,
         sex: SEX[String(meta.gender ?? p.emp_gender ?? '').toUpperCase()] ?? null,
