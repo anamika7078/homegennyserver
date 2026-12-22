@@ -13,8 +13,10 @@ There are three changes:
 
 ## 1. Terms & Privacy (client app + staff app)
 
+**Clients and staff have different Terms.** The client app uses the client Terms (`CLIENT_TERMS`), the staff app uses the staff Terms (`STAFF_TERMS`). The Privacy Policy (`PRIVACY`) is the same for both.
+
 ### Screens
-- **Settings / Profile → two separate rows:** "Terms & Conditions" and "Privacy Policy". Each opens the text from the API. Show `body_html` in a web view, or render `body_md`.
+- **Settings / Profile → two separate rows:** "Terms & Conditions" and "Privacy Policy". Each opens the text from the API: client app `GET /legal/client-terms`, staff app `GET /legal/staff-terms`, both apps `GET /legal/privacy`. Show `body_html` in a web view, or render `body_md`.
 - **"I agree and continue" screen.** It shows the title and version of both documents, a link to each, and one checkbox:
   "I have read and agree to the Terms & Conditions and Privacy Policy".
   The button stays disabled until the box is ticked.
@@ -24,10 +26,12 @@ There are three changes:
 
 ### APIs
 ```
-GET /legal              (public) → { documents: [ { type: "TERMS", version: 1, title, updated_at }, { type: "PRIVACY", ... } ] }
-GET /legal/terms        (public)
-GET /legal/privacy      (public)
-→ { "type": "TERMS", "version": 1, "title": "Terms & Conditions", "updated_at": "2026-12-22",
+GET /legal                (public) → { documents: [ { type: "CLIENT_TERMS", version: 1, title, updated_at },
+                                                  { type: "STAFF_TERMS", … }, { type: "PRIVACY", … } ] }
+GET /legal/client-terms   (public)  client app
+GET /legal/staff-terms    (public)  staff app
+GET /legal/privacy        (public)  both apps
+→ { "type": "CLIENT_TERMS", "version": 1, "title": "Terms & Conditions for Clients", "updated_at": "2026-12-22",
     "body_md": "…", "body_html": "<p>…</p><h2>1. What HomeGenny does</h2>…" }
 ```
 **What is still to agree to** comes in three places:
@@ -37,26 +41,28 @@ GET /legal/privacy      (public)
 
 All three have this field:
 ```
-"consent_required": [ { "type": "TERMS", "version": 1 }, { "type": "PRIVACY", "version": 1 } ]
+client: "consent_required": [ { "type": "CLIENT_TERMS", "version": 1 }, { "type": "PRIVACY", "version": 1 } ]
+staff:  "consent_required": [ { "type": "STAFF_TERMS",  "version": 1 }, { "type": "PRIVACY", "version": 1 } ]
 ```
-An empty list means nothing is pending. When it's not empty, show the agree screen. On Agree, call:
+An empty list means nothing is pending. When it's not empty, show the agree screen. Load the texts named in the list. On Agree, send the same list back:
 ```
 POST /me/consents
-{ "accept": [ { "type": "TERMS", "version": 1 }, { "type": "PRIVACY", "version": 1 } ] }
+{ "accept": [ { "type": "CLIENT_TERMS", "version": 1 }, { "type": "PRIVACY", "version": 1 } ] }
 → { "consent_required": [] }
 ```
+A staff login sending `CLIENT_TERMS` (or a client sending `STAFF_TERMS`) gets `400`.
 `400 OLD_VERSION { current_version }` means a newer version was published in the meantime. Reload the texts and show them again.
 
 **The gate.** When our Admin turns it on (it's off until your new build is with users), any write by a user who hasn't agreed returns:
 `403 { error: "CONSENT_REQUIRED", consent_required: [...] }`. Reads keep working. If you get this error anywhere, open the agree screen.
 
-**Staff request.** Send the Terms version the client ticked:
+**Staff request.** Send the client Terms version the client ticked:
 ```
 POST /client/staff-requests
 { …existing fields…, "terms_version": 1 }
 ```
 When the gate is on and the field is missing or old: `400 { error: "TERMS_NOT_ACCEPTED", current_version: 1 }`. Show the tick again with the current text.
-Get the current version from `GET /legal/terms` when the request screen opens.
+Get the current version from `GET /legal/client-terms` when the request screen opens.
 
 ---
 
