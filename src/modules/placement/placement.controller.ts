@@ -228,17 +228,18 @@ export class PlacementController {
   @ApiBody({
     schema: {
       type: 'object',
-      required: ['exit_date', 'exit_scenario_code'],
+      required: ['exit_date', 'exit_scenario_code', 'notes'],
       properties: {
         exit_date: { type: 'string', format: 'date' },
-        exit_scenario_code: { type: 'string', example: 'CLIENT_INITIATED' },
+        exit_scenario_code: { type: 'string', example: 'CLIENT_REQUESTED', description: 'CLIENT_REQUESTED | STAFF_RESIGNED | MUTUAL | TRIAL_NOT_CONFIRMED | TERMINATED_FOR_CAUSE (older codes still map)' },
+        notes: { type: 'string', description: 'Why it ends (5+ chars) — carried to the exit settlement' },
       },
     },
   })
   exit(
     @Req() req: { user: { id: string } },
     @Param('id') id: string,
-    @Body() body: { exit_date: string; exit_scenario_code: string },
+    @Body() body: { exit_date: string; exit_scenario_code: string; notes?: string },
   ): Promise<{ success: boolean }> {
     return this.service.exit(id, body, req.user.id);
   }

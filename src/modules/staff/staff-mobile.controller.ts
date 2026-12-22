@@ -577,7 +577,7 @@ export class StaffMobileController {
     const staff = await this.prisma.staffApplicant.findFirst({ where: { userId: req.user.id } });
     if (!staff) return { salary: null, message: 'No staff record is linked to this login.' };
 
-    const [months, held] = await Promise.all([this.payMonths(staff.id), this.heldMonths(staff.id)]);
+    const [months, held, settlements] = await Promise.all([this.payMonths(staff.id), this.heldMonths(staff.id), this.finalSettlements(staff.id)]);
     const checking = (m: number, y: number) =>
       `Your salary for ${m}/${y} is being checked by Finance. The slip appears here once it is approved.`;
     const wanted = month && year
@@ -590,13 +590,38 @@ export class StaffMobileController {
       return {
         salary: null,
         awaiting_approval: held,
+        final_settlements: settlements,
         message: isHeld
           ? checking(isHeld.period_month, isHeld.period_year)
           : month && year ? `No payroll for ${month}/${year}.` : 'No payroll has been run for you yet.',
       };
     }
 
-    return { salary: wanted, awaiting_approval: held };
+    return { salary: wanted, awaiting_approval: held, final_settlements: settlements };
+  }
+
+  /**
+   * Final settlements of ended placements (QA WP3.6): what the staff member is
+   * owed at exit, once Finance has approved it — the salary screen shows it.
+   */
+  private async finalSettlements(staffId: string) {
+    const rows = await this.prisma.$queryRaw<{
+      id: string; exit_date: Date; status: string; net_payable_to_staff: string; settled_at: Date | null;
+      customer_name: string | null; breakdown: { staff_side?: { label: string; amount: number }[] } | null;
+    }[]>`
+      SELECT es.id, es.exit_date, es.status, es.net_payable_to_staff, es.settled_at, fc.customer_name, es.breakdown
+        FROM exit_settlements es LEFT JOIN finance_customers fc ON fc.id = es.client_id
+       WHERE es.staff_id = ${staffId}::uuid AND es.status IN ('APPROVED','SETTLED')
+       ORDER BY es.exit_date DESC`;
+    return rows.map((r) => ({
+      id: r.id,
+      client_name: r.customer_name,
+      exit_date: r.exit_date.toISOString().slice(0, 10),
+      status: r.status,
+      amount: Number(r.net_payable_to_staff),
+      settled_at: r.settled_at?.toISOString() ?? null,
+      lines: (r.breakdown?.staff_side ?? []).filter((l) => Number(l.amount) !== 0),
+    }));
   }
 
   @Get('payslips')

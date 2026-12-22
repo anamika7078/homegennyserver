@@ -1,6 +1,8 @@
 import { Injectable, Logger, BadRequestException, NotFoundException } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { round2 } from '../../../common/finance/statutory-calc.util';
+import { computeGst, formatInvoiceNumber } from '../../../common/finance/gst.util';
+import { readSupplierSettings } from '../../../common/finance/supplier-settings';
 
 /**
  * The late-exit fee matrix, automated.
@@ -91,6 +93,25 @@ export class ExitSettlementService {
     }
 
     const days = args.daysSinceConfirmation ?? 0;
+    // D4 (QA WP3.6): the family pays a cancellation fee only when it ends the
+    // placement without cause. A staff member who resigns, or a mutual exit,
+    // costs the family nothing. A resignation carries no goodwill either; a
+    // mutual exit keeps the goodwill the service length earns.
+    if (args.reason === 'STAFF_RESIGNED') {
+      return {
+        band: 'STAFF_RESIGNED',
+        feeDays: 0, goodwillDays: 0, depositAction: 'REFUND',
+        rationale: 'The staff member resigned — no fee to the family (D4).',
+      };
+    }
+    if (args.reason === 'MUTUAL') {
+      const goodwillDays = days < 30 ? 0 : days <= 90 ? 7 : 15;
+      return {
+        band: 'MUTUAL_EXIT',
+        feeDays: 0, goodwillDays, depositAction: 'REFUND',
+        rationale: `Mutual exit ${days} days after confirmation — no fee to the family (D4)${goodwillDays ? `, ${goodwillDays} days goodwill` : ''}.`,
+      };
+    }
     if (days < 30) {
       return {
         band: 'POST_CONFIRM_UNDER_30D',
@@ -293,6 +314,7 @@ export class ExitSettlementService {
     trialExtended?: boolean;
     scenarioCode?: string;
     actorId?: string;
+    notes?: string;
   }) {
     const existing = await this.dataSource.query<{ id: string; status: string }[]>(
       `SELECT id, status FROM exit_settlements WHERE placement_id = $1`, [args.placementId],
@@ -304,6 +326,12 @@ export class ExitSettlementService {
     }
 
     const p = await this.preview(args);
+    // The RM's own words on why it ended travel with the settlement (QA WP3.6).
+    const [pl] = await this.dataSource.query<{ metadata: Record<string, unknown> | null }[]>(
+      `SELECT metadata FROM placements WHERE id = $1`, [args.placementId],
+    );
+    const rmNotes = typeof pl?.metadata?.exit_notes === 'string' ? (pl.metadata.exit_notes as string) : null;
+    const breakdown = { ...p.breakdown, rm_notes: rmNotes, finance_notes: args.notes?.trim() || null };
 
     const [row] = await this.dataSource.query<Record<string, unknown>[]>(
       `INSERT INTO exit_settlements
@@ -325,7 +353,7 @@ export class ExitSettlementService {
         p.final_month_days, p.final_month_amount,
         p.deposit_amount, p.deposit_action, p.deposit_refund_amount,
         p.net_payable_to_staff, p.net_receivable_from_client,
-        JSON.stringify(p.breakdown), args.actorId ?? null, p.advance_recovered,
+        JSON.stringify(breakdown), args.actorId ?? null, p.advance_recovered,
       ],
     );
 
@@ -374,7 +402,7 @@ export class ExitSettlementService {
       throw new BadRequestException(`Settlement is ${s.status}; approve it before settling.`);
     }
 
-    return this.dataSource.transaction(async (manager) => {
+    const out = await this.dataSource.transaction(async (manager) => {
       const depositEvent = s.deposit_action === 'FORFEIT' ? 'FORFEITURE' : 'REFUND';
       await manager.query(
         `UPDATE deposits
@@ -392,14 +420,117 @@ export class ExitSettlementService {
 
       await this.recoverAdvanceAtExit(manager, s.staff_id, parseFloat(s.advance_recovered ?? '0'), id);
 
+      // The money movements (QA WP3.6): what the family owes becomes an
+      // invoice it sees in Pay; what the staff member is owed is recorded as
+      // their final payout. Both are on the settlement row.
+      const invoice = await this.raiseSettlementInvoice(manager, id);
+      const [full] = await manager.query<Record<string, unknown>[]>(`SELECT breakdown, net_payable_to_staff FROM exit_settlements WHERE id = $1`, [id]);
+      const breakdown = {
+        ...((full?.breakdown as Record<string, unknown>) ?? {}),
+        ...(invoice ? { client_invoice: invoice } : {}),
+        staff_payout: { amount: Number(full?.net_payable_to_staff ?? 0), status: 'SETTLED', at: new Date().toISOString() },
+      };
       const [row] = await manager.query<Record<string, unknown>[]>(
-        `UPDATE exit_settlements SET status = 'SETTLED', settled_at = NOW(), updated_at = NOW()
+        `UPDATE exit_settlements SET status = 'SETTLED', settled_at = NOW(), updated_at = NOW(), breakdown = $2::jsonb
          WHERE id = $1 RETURNING *`,
-        [id],
+        [id, JSON.stringify(breakdown)],
       );
-      this.logger.log(`[EXIT_SETTLEMENT] ${id} settled, deposit ${depositEvent}`);
-      return row;
+      this.logger.log(`[EXIT_SETTLEMENT] ${id} settled, deposit ${depositEvent}${invoice ? `, invoice ${invoice.invoice_number}` : ''}`);
+      return { row, invoice };
     });
+    await this.notifySettled(id, out.invoice).catch((e) => this.logger.warn(`settlement notices: ${(e as Error).message}`));
+    return { ...(out.row as object), client_invoice: out.invoice };
+  }
+
+  /** The family's cancellation fee as its own invoice (not one of the period invoices). */
+  private async raiseSettlementInvoice(
+    manager: { query<T = any>(sql: string, params?: unknown[]): Promise<T> },
+    settlementId: string,
+  ): Promise<{ id: string; invoice_number: string; total: number } | null> {
+    const [s] = await manager.query<{
+      placement_id: string; client_id: string; exit_date: Date; net_receivable_from_client: string; fee_band: string;
+      staff_name: string; gstn: string | null; state: string | null;
+    }[]>(
+      `SELECT es.placement_id, es.client_id, es.exit_date, es.net_receivable_from_client, es.fee_band,
+              sa.full_name AS staff_name, fc.gstn, fc.state
+         FROM exit_settlements es
+         JOIN staff_applicants sa ON sa.id = es.staff_id
+         JOIN finance_customers fc ON fc.id = es.client_id
+        WHERE es.id = $1`,
+      [settlementId],
+    );
+    const fee = round2(Number(s?.net_receivable_from_client ?? 0));
+    if (!s || !(fee > 0)) return null;
+    const supplier = await readSupplierSettings(manager);
+    const gst = computeGst({ taxableValue: fee, gstRatePct: supplier.gstRatePct, supplier, recipientGstin: s.gstn, recipientState: s.state });
+    const seqResult = await manager.query(
+      `UPDATE finance_customers SET bill_seq = bill_seq + 1 WHERE id = $1 RETURNING bill_no_prefix, bill_seq`, [s.client_id],
+    );
+    const seqRows = (Array.isArray(seqResult[0]) ? seqResult[0] : seqResult) as { bill_no_prefix: string; bill_seq: number }[];
+    let seq = seqRows[0].bill_seq;
+    let number = formatInvoiceNumber(seqRows[0].bill_no_prefix, seq);
+    for (let guard = 0; guard < 1000; guard++) {
+      const taken = await manager.query(`SELECT 1 FROM client_invoices WHERE invoice_number = $1 LIMIT 1`, [number]);
+      if (!taken.length) break;
+      seq += 1;
+      number = formatInvoiceNumber(seqRows[0].bill_no_prefix, seq);
+    }
+    await manager.query(`UPDATE finance_customers SET bill_seq = GREATEST(bill_seq, $1) WHERE id = $2`, [seq, s.client_id]);
+    const exit = new Date(s.exit_date);
+    const day = new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
+    const due = new Date(Date.parse(`${day}T00:00:00Z`) + 7 * 86_400_000).toISOString().slice(0, 10);
+    const total = round2(fee + gst.totalTax);
+    const ins = await manager.query(
+      `INSERT INTO client_invoices
+         (id, placement_id, client_id, invoice_number, invoice_seq, period_month, period_year,
+          staff_salary_component, management_fee, gst_amount, esic_employer, pf_employer,
+          total_amount, due_date, status, is_consolidated, document_type,
+          supplier_gstin, supplier_state, recipient_gstin, recipient_state,
+          place_of_supply, sac_code, taxable_value, cgst_amount, sgst_amount, igst_amount,
+          period_from, period_to)
+       VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, 0, $7, $8, 0, 0, $9, $10::date, 'SENT', false, $11,
+               $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22::date, $22::date)
+       RETURNING id`,
+      [s.placement_id, s.client_id, number, seq, exit.getUTCMonth() + 1, exit.getUTCFullYear(), fee, gst.totalTax, total, due,
+        gst.documentType, supplier.gstin, supplier.state, s.gstn, s.state, gst.placeOfSupply, supplier.sacCode,
+        fee, gst.cgst, gst.sgst, gst.igst, exit.toISOString().slice(0, 10)],
+    );
+    const invoiceId = ((Array.isArray(ins[0]) ? ins[0] : ins) as { id: string }[])[0].id;
+    await manager.query(
+      `INSERT INTO invoice_items (id, invoice_id, description, amount, is_taxable, placement_id, sac_code, sort_order)
+       VALUES (gen_random_uuid(), $1, $2, $3, true, $4, $5, 0)`,
+      [invoiceId, `Cancellation fee on ending ${s.staff_name}'s placement (exit ${exit.toISOString().slice(0, 10)})`, fee, s.placement_id, supplier.sacCode],
+    );
+    if (gst.totalTax > 0) {
+      await manager.query(
+        `INSERT INTO invoice_items (id, invoice_id, description, amount, is_taxable, sort_order) VALUES (gen_random_uuid(), $1, $2, $3, false, 1)`,
+        [invoiceId, gst.isInterState ? `IGST @ ${gst.gstRatePct}%` : `CGST @ ${gst.gstRatePct / 2}% + SGST @ ${gst.gstRatePct / 2}%`, gst.totalTax],
+      );
+    }
+    return { id: invoiceId, invoice_number: number, total };
+  }
+
+  /** The family and the staff member hear what the settlement came to. */
+  private async notifySettled(id: string, invoice: { invoice_number: string; total: number } | null) {
+    const [s] = await this.dataSource.query<{ staff_user: string | null; client_user: string | null; net_payable_to_staff: string; staff_name: string; customer_name: string | null }[]>(
+      `SELECT sa.user_id AS staff_user, fc.user_id AS client_user, es.net_payable_to_staff, sa.full_name AS staff_name, fc.customer_name
+         FROM exit_settlements es JOIN staff_applicants sa ON sa.id = es.staff_id LEFT JOIN finance_customers fc ON fc.id = es.client_id
+        WHERE es.id = $1`,
+      [id],
+    );
+    if (!s) return;
+    const add = (userId: string | null, title: string, body: string) => userId
+      ? this.dataSource.query(
+          `INSERT INTO notifications (id, user_id, title, body, template, channel, status, sent_at, payload, created_at)
+           VALUES (gen_random_uuid(), $1, $2, $3, 'EXIT_SETTLED', 'IN_APP', 'SENT', NOW(), $4::jsonb, NOW())`,
+          [userId, title, body, JSON.stringify({ settlement_id: id })],
+        )
+      : Promise.resolve();
+    const toStaff = round2(Number(s.net_payable_to_staff ?? 0));
+    await add(s.staff_user, 'Final settlement done',
+      toStaff > 0 ? `Your final settlement for ${s.customer_name ?? 'your last placement'} is ₹${toStaff.toLocaleString('en-IN')}.` : `Your final settlement for ${s.customer_name ?? 'your last placement'} is done; nothing more is due.`);
+    await add(s.client_user, 'Final settlement',
+      invoice ? `Invoice ${invoice.invoice_number} for ₹${invoice.total.toLocaleString('en-IN')} — the cancellation fee for ending ${s.staff_name}'s placement — is in Pay.` : `${s.staff_name}'s placement is settled. Nothing is due from you.`);
   }
 
   /**
@@ -461,7 +592,9 @@ export class ExitSettlementService {
     return this.dataSource.query(
       `SELECT p.id AS placement_id, p.staff_id, p.exit_date, p.status, p.confirmed_at,
               p.staff_salary, sa.staff_code, sa.full_name AS staff_name,
-              fc.customer_name
+              fc.customer_name,
+              -- What the RM chose and wrote when ending it (QA WP3.6): the form opens on them.
+              p.exit_scenario_code AS exit_reason, p.metadata->>'exit_notes' AS exit_notes
        FROM placements p
        JOIN staff_applicants sa ON sa.id = p.staff_id
        LEFT JOIN finance_customers fc ON fc.id = p.client_id

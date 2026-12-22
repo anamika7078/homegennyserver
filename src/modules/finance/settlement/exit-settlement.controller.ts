@@ -53,7 +53,7 @@ export class ExitSettlementController {
   create(
     @Body() body: {
       placement_id: string; exit_date: string; reason: ExitReason;
-      trial_extended?: boolean; scenario_code?: string;
+      trial_extended?: boolean; scenario_code?: string; notes?: string;
     },
     @Req() req: { user?: { id?: string } },
   ) {
@@ -64,6 +64,7 @@ export class ExitSettlementController {
       trialExtended: body.trial_extended,
       scenarioCode: body.scenario_code,
       actorId: req.user?.id,
+      notes: body.notes,
     });
   }
 

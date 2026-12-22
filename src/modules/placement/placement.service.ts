@@ -1033,25 +1033,59 @@ export class PlacementService {
 
   async exit(
     id: string,
-    data: { exit_date: string; exit_scenario_code: string },
+    data: { exit_date: string; exit_scenario_code: string; notes?: string },
     actorId?: string,
   ) {
+    // The exit reasons are the settlement's own (QA WP3.6), so Finance's
+    // settlement opens on what the RM chose; the older codes still map.
+    const LEGACY: Record<string, string> = {
+      CLIENT_INITIATED: 'CLIENT_REQUESTED', STAFF_INITIATED: 'STAFF_RESIGNED', PERFORMANCE_ISSUE: 'TERMINATED_FOR_CAUSE',
+    };
+    const REASONS = ['CLIENT_REQUESTED', 'STAFF_RESIGNED', 'MUTUAL', 'TRIAL_NOT_CONFIRMED', 'TERMINATED_FOR_CAUSE'];
+    const code = LEGACY[String(data.exit_scenario_code ?? '').toUpperCase()] ?? String(data.exit_scenario_code ?? '').toUpperCase();
+    if (!REASONS.includes(code)) throw new BadRequestException(`exit_scenario_code must be one of ${REASONS.join(', ')}.`);
+    const notes = String(data.notes ?? '').trim();
+    if (notes.length < 5) throw new BadRequestException('Write why the placement ends (at least 5 characters) — Finance and the settlement use it.');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(data.exit_date ?? ''))) throw new BadRequestException('exit_date must be a date (YYYY-MM-DD).');
+    const p = await this.prisma.placement.findUnique({ where: { id } });
+    if (!p) throw new NotFoundException('Placement not found');
+    if (!['TRIAL', 'CONFIRMED'].includes(p.status)) throw new BadRequestException(`This placement is already ${p.status.toLowerCase()}.`);
+    if (p.trialStartDate && data.exit_date < p.trialStartDate.toISOString().slice(0, 10)) {
+      throw new BadRequestException(`The exit date is before the placement started (${p.trialStartDate.toISOString().slice(0, 10)}).`);
+    }
+    const meta = (p.metadata && typeof p.metadata === 'object' ? p.metadata : {}) as Record<string, unknown>;
     await this.prisma.$executeRaw`
       UPDATE placements SET status = 'EXITED', exit_date = ${data.exit_date}::date,
-        exit_scenario_code = ${data.exit_scenario_code}, updated_at = NOW()
+        exit_scenario_code = ${code}, updated_at = NOW(),
+        metadata = ${JSON.stringify({ ...meta, exit_notes: notes, exit_by: actorId ?? null, exit_at: new Date().toISOString() })}::jsonb
       WHERE id = ${id}::uuid
-    `.catch(async () => {
-      await this.prisma.placement.update({
-        where: { id },
-        data: { status: PlacementStatus.EXITED },
-      });
-    });
+    `;
+    // Both sides hear it (QA R38).
+    const [staff, client] = await Promise.all([
+      this.prisma.staffApplicant.findUnique({ where: { id: p.staffId }, select: { userId: true, fullName: true, assignedRmId: true } }),
+      this.prisma.financeCustomer.findUnique({ where: { id: p.clientId }, select: { userId: true, customerName: true } }),
+    ]);
+    const words: Record<string, string> = {
+      CLIENT_REQUESTED: 'the family asked to end it', STAFF_RESIGNED: 'the staff member resigned', MUTUAL: 'both sides agreed',
+      TRIAL_NOT_CONFIRMED: 'the trial was not confirmed', TERMINATED_FOR_CAUSE: 'it was ended for cause',
+    };
+    const note = (userId: string | null | undefined, title: string, body: string) => userId
+      ? this.prisma.notification.create({
+          data: { userId, title, body, template: 'PLACEMENT_ENDED', channel: 'IN_APP', status: 'SENT', sentAt: new Date(),
+                  payload: { placement_id: id, exit_date: data.exit_date, reason: code } },
+        }).catch(() => undefined)
+      : Promise.resolve(undefined);
+    await note(staff?.userId, 'Placement ended',
+      `Your work at ${client?.customerName ?? 'the client'} ends on ${data.exit_date} (${words[code]}). Your RM will contact you; your final pay is settled by Finance.`);
+    await note(client?.userId, 'Staff placement ended',
+      `${staff?.fullName ?? 'Your staff member'}'s placement ends on ${data.exit_date} (${words[code]}). Any final amount will come as an invoice in Pay.`);
+    if (p.rmId && p.rmId !== actorId) await note(p.rmId, 'Placement ended', `${staff?.fullName ?? 'Staff'} at ${client?.customerName ?? 'client'} ends ${data.exit_date}: ${notes}`);
     await this.audit.log({
       actorId,
       action: AuditAction.DEPLOYMENT_ACTION,
       entityType: 'placement',
       entityId: id,
-      metadata: data,
+      metadata: { ...data, exit_scenario_code: code, notes },
     });
     return { success: true };
   }
