@@ -61,3 +61,4 @@ scratch/.care_proof_fixture.json
 # QA-fix suite outputs (local runs)
 scratch/_qafix_api_results.json
 scratch/_qafix_state.json
+scratch/_qafix_report_results.json
