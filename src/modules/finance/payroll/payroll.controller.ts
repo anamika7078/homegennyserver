@@ -69,9 +69,11 @@ export class FinancePayrollController {
   @Roles(UserRole.FINANCE, UserRole.ADMIN)
   @ApiOperation({ summary: 'Generate attendance-based payroll / invoice by employee code' })
   generateAttendanceByCode(
-    @Body() body: { code: string; month: number; year: number },
+    @Body() body: { code: string; month: number; year: number; to_date?: string },
   ) {
-    return this.service.generateAttendanceByCode(body.code, body.month, body.year);
+    // to_date (YYYY-MM-DD): run only up to that day, e.g. the 21st, so the
+    // client can be invoiced 1–21 (QA WP3.3). Omitted: the rest of the month.
+    return this.service.generateAttendanceByCode(body.code, body.month, body.year, body.to_date);
   }
 
   @Get('attendance-preview/download')
@@ -176,6 +178,16 @@ export class FinancePayrollController {
   })
   release(@Param('id') id: string, @Body() body: { reason?: string }, @Req() req: { user?: { id?: string } }) {
     return this.service.releaseByAdmin(id, body?.reason ?? '', req.user?.id);
+  }
+
+  @Post(':id/delete')
+  @Roles(UserRole.FINANCE, UserRole.ADMIN)
+  @ApiOperation({
+    summary: 'Delete a payroll row that is on no invoice and not on a released slip (QA WP3.3)',
+    description: 'Body { reason } (5+ chars). The row is kept in payroll_records_voided; its advance recovery / incentives wait again.',
+  })
+  deletePayroll(@Param('id') id: string, @Body() body: { reason?: string }, @Req() req: { user?: { id?: string } }) {
+    return this.correction.deletePayroll(id, body?.reason, req.user?.id);
   }
 
   @Post(':id/rerun')

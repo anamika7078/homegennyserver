@@ -280,6 +280,48 @@ export class InvoiceCorrectionService {
    * the invoice is rebuilt in place, keeping its number. A row on an approved
    * invoice is already a payslip — reject the invoice instead.
    */
+  /**
+   * Finance deletes a payroll row that is on no invoice yet and not on a
+   * released slip (QA R48, WP3.3): e.g. a whole month run by mistake when
+   * the client is invoiced up to the 21st. The row is voided (kept in
+   * payroll_records_voided, source CANCEL) and any advance recovery or
+   * incentive it carried goes back to waiting.
+   */
+  async deletePayroll(payrollId: string, reason: string | undefined, actorId?: string) {
+    const text = String(reason ?? '').trim();
+    if (text.length < 5) throw new BadRequestException('Say why this payroll is deleted (at least 5 characters).');
+    const [r] = await this.dataSource.query(
+      `SELECT pr.id, pr.released_at, pr.status, pr.disbursement_status, pr.client_invoice_id,
+              ci.invoice_number, ci.status AS invoice_status, sa.full_name AS staff_name, pr.period_from, pr.period_to
+         FROM payroll_records pr
+         LEFT JOIN client_invoices ci ON ci.id = pr.client_invoice_id
+         LEFT JOIN staff_applicants sa ON sa.id = pr.staff_id
+        WHERE pr.id = $1`,
+      [payrollId],
+    ) as { id: string; released_at: Date | null; status: string; disbursement_status: string; client_invoice_id: string | null;
+           invoice_number: string | null; invoice_status: string | null; staff_name: string | null; period_from: unknown; period_to: unknown }[];
+    if (!r) throw new NotFoundException(`Payroll record ${payrollId} not found`);
+    if (r.client_invoice_id) {
+      throw new BadRequestException(
+        `This payroll is on invoice ${r.invoice_number} (${String(r.invoice_status).toLowerCase()}). ` +
+          (r.invoice_status === 'DRAFT' ? 'Use Re-run, or cancel that draft invoice first.' : 'Reject or credit the invoice instead.'),
+      );
+    }
+    if (r.released_at) throw new BadRequestException('This salary slip has already been released to the staff member, so it cannot be deleted.');
+    if (r.disbursement_status !== 'NOT_STARTED' || ['PAID', 'LOCKED'].includes(r.status)) {
+      throw new BadRequestException(`This payroll is already ${r.status === 'PAID' ? 'paid' : `in payout (${r.disbursement_status.toLowerCase()})`} and cannot be deleted.`);
+    }
+    await this.assertVoidable(this.dataSource, [r.id]);
+    await this.dataSource.transaction((m) => this.voidRows(m, [r.id], 'CANCEL', `Deleted by Finance: ${text}`, actorId));
+    this.logger.log(`[PAYROLL_DELETED] ${payrollId} (${r.staff_name}) by ${actorId ?? 'unknown'}: ${text}`);
+    return {
+      deleted_payroll_id: payrollId,
+      staff_name: r.staff_name,
+      period: formatPeriod({ from: isoDate(r.period_from)!, to: isoDate(r.period_to)! }),
+      message: 'Payroll deleted. Its advance recovery and incentives are waiting for the next payroll again.',
+    };
+  }
+
   async rerunPayroll(payrollId: string, reason: string | undefined, actorId?: string) {
     const text = String(reason ?? '').trim() || 'payroll re-run after a correction';
     const rows = await this.dataSource.query(

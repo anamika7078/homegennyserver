@@ -188,3 +188,71 @@ export async function applyLedger(runner: Runner, row: Record<string, unknown>) 
   }
   return current ?? row;
 }
+
+/**
+ * What applyLedger will do to the payroll rows about to be written — read
+ * only, nothing changes (QA R17, WP3.2). The one-staff preview showed the
+ * attendance pay alone, so a staff member with an advance saw ₹343.72 in the
+ * preview and ₹171.86 on the slip. Same rules as applyLedger: arrears and
+ * incentives first, then recovery out of the net they leave, at most the
+ * recovery cap share of it (cap-exempt recovery may take the whole net).
+ * Rows are taken in the order the real run writes them.
+ */
+export async function previewLedger(
+  runner: Runner,
+  rows: { staff_id: string; placement_id: string; period_month: number; period_year: number; net_salary: number; esic_employee: number }[],
+) {
+  if (!rows.length) return [];
+  const staffId = rows[0].staff_id;
+  const pending = await runner.query<{
+    id: string; kind: string; amount: string; reason: string; funded_by: string | null;
+    placement_id: string | null; target_month: number | null; target_year: number | null; cap_exempt: boolean;
+  }[]>(
+    `SELECT id, kind, amount, reason, funded_by, placement_id, target_month, target_year, cap_exempt
+       FROM pay_adjustments
+      WHERE staff_id = $1 AND status = 'PENDING' AND kind IN ('ARREARS','INCENTIVE','ADVANCE_RECOVERY')
+      ORDER BY created_at`,
+    [staffId],
+  );
+  const settings = await readPayLedgerSettings(runner);
+  // Amounts still waiting, as the run goes from row to row.
+  const left = new Map(pending.map((p) => [p.id, Number(p.amount)]));
+  return rows.map((row) => {
+    const when = Number(row.period_year) * 12 + Number(row.period_month);
+    const due = pending.filter((p) => (left.get(p.id) ?? 0) > 0
+      && (p.target_year == null || p.target_month == null || Number(p.target_year) * 12 + Number(p.target_month) <= when));
+    const credits = due.filter((p) => p.kind === 'ARREARS'
+      || (p.kind === 'INCENTIVE' && (p.funded_by !== 'CLIENT' || p.placement_id === row.placement_id)));
+    const sum = (list: typeof due, kind: string) => round2(list.filter((p) => p.kind === kind).reduce((s, p) => s + (left.get(p.id) ?? 0), 0));
+    const arrears = sum(credits, 'ARREARS');
+    const incentive = sum(credits, 'INCENTIVE');
+    for (const c of credits) left.set(c.id, 0);
+    const covered = settings.incentiveEsic && Number(row.esic_employee ?? 0) > 0;
+    const incentiveEsic = covered ? round2(incentive * (ESIC_EMPLOYEE_RATE_DEFAULT / 100)) : 0;
+    let net = round2(Number(row.net_salary) + arrears + incentive - incentiveEsic);
+    let capRoom = round2(net * (settings.recoveryCapPct / 100));
+    let wholeRoom = net;
+    const recovered: { amount: number; reason: string }[] = [];
+    for (const r of due.filter((p) => p.kind === 'ADVANCE_RECOVERY')) {
+      const amount = left.get(r.id) ?? 0;
+      const room = r.cap_exempt ? wholeRoom : Math.min(capRoom, wholeRoom);
+      if (room <= 0 || amount <= 0) continue;
+      const taken = round2(Math.min(amount, room));
+      left.set(r.id, round2(amount - taken));
+      wholeRoom = round2(wholeRoom - taken);
+      if (!r.cap_exempt) capRoom = round2(capRoom - taken);
+      recovered.push({ amount: taken, reason: r.reason });
+    }
+    const advanceRecovery = round2(recovered.reduce((s, r) => s + r.amount, 0));
+    net = round2(net - advanceRecovery);
+    return {
+      placement_id: row.placement_id,
+      arrears, incentive, incentive_esic_employee: incentiveEsic,
+      advance_recovery: advanceRecovery,
+      advance_recovery_note: recovered.length ? recovered.map((r) => `₹${r.amount.toLocaleString('en-IN')} — ${r.reason}`).join('; ') : null,
+      recovery_cap_pct: settings.recoveryCapPct,
+      net_salary: net,
+      advance_left_after: round2(pending.filter((p) => p.kind === 'ADVANCE_RECOVERY').reduce((s, p) => s + (left.get(p.id) ?? 0), 0)),
+    };
+  });
+}

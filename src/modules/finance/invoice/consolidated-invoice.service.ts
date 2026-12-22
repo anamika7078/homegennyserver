@@ -425,7 +425,7 @@ export class ConsolidatedInvoiceService {
       const span = formatPeriod({ from: isoDate(r.period_from)!, to: isoDate(r.period_to)! });
       throw new BadRequestException(
         `${r.staff_name}'s payroll is already run for ${span}, past ${to}. ` +
-          `Invoice up to ${isoDate(r.period_to)} instead, or delete that payroll and run it again.`,
+          `Invoice up to ${isoDate(r.period_to)} instead, or delete that payroll (Finance → Payroll → Delete) and run it again up to ${to}.`,
       );
     }
   }

@@ -52,6 +52,7 @@ export interface PayrollRecordRow {
   staff_code: string | null;
 }
 
+import { previewLedger } from '../../../common/finance/pay-ledger';
 @Injectable()
 export class FinancePayrollService {
   private readonly logger = new Logger(FinancePayrollService.name);
@@ -361,8 +362,24 @@ export class FinancePayrollService {
           )
         : undefined;
 
+      // What the slip will really say: the same arrears / incentive / advance
+      // recovery the run applies, house by house in the run's order (WP3.2).
+      const order = placements.length ? placements.map((p) => p.id) : [lookup.placement_id];
+      const previews = new Map<string, any>([[lookup.placement_id, preview], ...(perPlacement ?? []).map((x) => [x.placement_id, x.preview] as [string, any])]);
+      const ledgerRows = order
+        .filter((id) => previews.has(id))
+        .map((id) => {
+          const c = (previews.get(id)?.calculation ?? {}) as { netSalary?: number; esicEmployee?: number };
+          return { staff_id: lookup.staff_id, placement_id: id, period_month: month, period_year: year, net_salary: Number(c.netSalary ?? 0), esic_employee: Number(c.esicEmployee ?? 0) };
+        });
+      const slips: Awaited<ReturnType<typeof previewLedger>> = await previewLedger(this.dataSource, ledgerRows).catch(() => []);
+      const slipOf = (id: string) => slips.find((s) => s.placement_id === id) ?? null;
+
       return {
         ...preview,
+        /** The slip after arrears, incentives and advance recovery — what the staff member is paid. */
+        slip: slipOf(lookup.placement_id),
+        slip_net_total: slips.length ? Math.round(slips.reduce((t, s) => t + s.net_salary, 0) * 100) / 100 : null,
         type: 'PLACEMENT',
         staff_code: lookup.staff_code,
         staff_name: lookup.staff_name,
@@ -371,7 +388,7 @@ export class FinancePayrollService {
         invoice_id: existing[0]?.invoice_id ?? null,
         invoice_number: existing[0]?.invoice_number ?? null,
         /** Present only when she works at more than one house. */
-        placements: perPlacement,
+        placements: perPlacement?.map((x) => ({ ...x, slip: slipOf(x.placement_id) })),
       };
     }
 
@@ -398,7 +415,16 @@ export class FinancePayrollService {
    * client mid-month must not be blocked by the first one already being done.
    * See docs/HOURLY_MULTI_CLIENT_PLAN.md §B4.
    */
-  async generateAttendanceByCode(code: string, month: number, year: number) {
+  async generateAttendanceByCode(code: string, month: number, year: number, toDate?: string) {
+    let till: string | undefined;
+    if (toDate) {
+      const last = new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
+      const first = `${year}-${String(month).padStart(2, '0')}-01`;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(toDate) || toDate < first || toDate > last) {
+        throw new BadRequestException(`to_date must be a day in ${month}/${year} (YYYY-MM-DD).`);
+      }
+      till = toDate;
+    }
     const lookup = await this.resolveCode(code);
 
     if (!lookup.placement_id) {
@@ -413,7 +439,7 @@ export class FinancePayrollService {
 
     for (const p of placements) {
       try {
-        const result = await this.corePayroll.runAttendancePayroll(p.id, month, year);
+        const result = await this.corePayroll.runAttendancePayroll(p.id, month, year, till);
         runs.push({
           placement_id: p.id,
           client_name: p.client_name,
