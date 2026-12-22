@@ -60,6 +60,7 @@ export interface PlacementList {
 }
 
 export interface PlacementRow {
+  hr_onboarded?: boolean | null;
   id: string;
   staff_id: string;
   client_id: string;
@@ -221,7 +222,7 @@ export class PlacementService {
     metadata?: unknown;
     createdAt: Date;
     updatedAt: Date;
-  }, staff?: { staffCode: string; series: string | null; fullName?: string | null } | null, client?: { customerName: string } | null): PlacementRow {
+  }, staff?: { staffCode: string; series: string | null; fullName?: string | null; employeeRecord?: { id: string } | null } | null, client?: { customerName: string } | null): PlacementRow {
     const metadata = (p.metadata as Record<string, unknown> | null) ?? {};
     return {
       id: p.id,
@@ -259,6 +260,9 @@ export class PlacementService {
       wage_breakup: metadata.wage_breakup ?? null,
       created_at: p.createdAt,
       updated_at: p.updatedAt,
+      // HR onboarding is a step of every placement (QA WP3.11): false until
+      // HR has made the employee record (payslips, documents, statutory).
+      hr_onboarded: staff ? Boolean(staff.employeeRecord) : null,
       staff_code: staff?.staffCode,
       series: staff?.series ?? undefined,
       staff_name: staff?.fullName ?? undefined,
@@ -1030,7 +1034,7 @@ export class PlacementService {
     const [staffRows, clientRows] = await Promise.all([
       this.prisma.staffApplicant.findMany({
         where: { id: { in: staffIds } },
-        select: { id: true, staffCode: true, series: true, fullName: true },
+        select: { id: true, staffCode: true, series: true, fullName: true, employeeRecord: { select: { id: true } } },
       }),
       this.prisma.financeCustomer.findMany({
         where: { id: { in: clientIds } },

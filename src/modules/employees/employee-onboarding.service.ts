@@ -55,6 +55,7 @@ export interface OnboardFromPipelineDto {
  * The applicant row is never mutated or deleted: it stays the permanent record
  * of how this person got hired.
  */
+import { stateFromPincode } from '../../common/finance/gst.util';
 @Injectable()
 export class EmployeeOnboardingService {
   private readonly logger = new Logger(EmployeeOnboardingService.name);
@@ -101,13 +102,32 @@ export class EmployeeOnboardingService {
         pipelineStage: true,
         restrictedListFlag: true,
         createdAt: true,
+        metadata: true,
         branch: { select: { id: true, name: true } },
         assignedRm: { select: { id: true, fullName: true } },
       },
       orderBy: { updatedAt: 'desc' },
       take: limit,
     });
-    return { items, total: items.length };
+    // What the staff member already filled in their profile, so HR's form
+    // starts with it instead of retyping it (QA R53, WP3.11).
+    return {
+      items: items.map(({ metadata, ...s }) => {
+        const m = (metadata && typeof metadata === 'object' ? metadata : {}) as Record<string, unknown>;
+        const pincode = typeof m.pincode === 'string' ? m.pincode : null;
+        return {
+          ...s,
+          profile: {
+            gender: typeof m.gender === 'string' ? m.gender : null,
+            city: typeof m.city === 'string' ? m.city : null,
+            area: typeof m.area === 'string' ? m.area : null,
+            pincode,
+            state: stateFromPincode(pincode),
+          },
+        };
+      }),
+      total: items.length,
+    };
   }
 
   /**

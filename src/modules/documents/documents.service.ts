@@ -35,12 +35,27 @@ const EXTENSION_BY_MIME: Record<string, string> = {
 /** fileUrl holds the storage key (hr-documents/<employeeId>/...), or 'unavailable' for a remarked gap. */
 const hasStoredFile = (fileUrl?: string | null): fileUrl is string => !!fileUrl && fileUrl !== 'unavailable';
 
+import { PrismaService } from '../../prisma/prisma.service';
 @Injectable()
 export class DocumentsService {
   constructor(
     private readonly repo: DocumentsRepository,
     private readonly storage: FileStorageService,
+    private readonly prisma: PrismaService,
   ) {}
+
+  /** The staff member behind a document hears HR's decision (QA R26, WP3.11). */
+  private async tellStaff(employeeId: string | null | undefined, title: string, body: string, template: string, docId: string) {
+    if (!employeeId) return;
+    const emp = await this.prisma.employee.findUnique({ where: { id: employeeId }, select: { staffApplicantId: true } }).catch(() => null);
+    const staff = emp?.staffApplicantId
+      ? await this.prisma.staffApplicant.findUnique({ where: { id: emp.staffApplicantId }, select: { userId: true } }).catch(() => null)
+      : null;
+    if (!staff?.userId) return;
+    await this.prisma.notification.create({
+      data: { userId: staff.userId, title, body, template, channel: 'IN_APP', status: 'SENT', sentAt: new Date(), payload: { document_id: docId } },
+    }).catch(() => undefined);
+  }
 
   calculateStatus(validTill?: Date | null): string {
     if (!validTill) return 'Verified';
@@ -310,23 +325,28 @@ export class DocumentsService {
   /** HR accepts a staff upload; its status then follows the expiry date like any HR upload. */
   async verify(id: string, hrUserId: string) {
     const doc = await this.findPending(id);
-    return this.repo.update(doc.id, {
+    const updated = await this.repo.update(doc.id, {
       status: this.calculateStatus(doc.validTill),
       metadata: { ...(doc.metadata as object), verifiedByUserId: hrUserId, verifiedAt: new Date().toISOString() },
     });
+    await this.tellStaff((doc as { employeeId?: string }).employeeId, 'Document accepted', `HR has accepted your ${doc.type}.`, 'DOCUMENT_VERIFIED', doc.id);
+    return updated;
   }
 
   /** HR turns a staff upload down with a reason the staff member sees in the app; they can upload again. */
   async reject(id: string, hrUserId: string, remark: string) {
     if (!remark?.trim()) throw new BadRequestException('A remark is required to reject a document');
     const doc = await this.findPending(id);
-    return this.repo.update(doc.id, {
+    const updated = await this.repo.update(doc.id, {
       status: REJECTED,
       metadata: {
         ...(doc.metadata as object),
         rejection: { remark: remark.trim(), byUserId: hrUserId, at: new Date().toISOString() },
       },
     });
+    await this.tellStaff((doc as { employeeId?: string }).employeeId, 'Document not accepted',
+      `HR could not accept your ${doc.type}: ${remark.trim()}. Open Documents to upload it again.`, 'DOCUMENT_REJECTED', doc.id);
+    return updated;
   }
 
   private async findPending(id: string) {

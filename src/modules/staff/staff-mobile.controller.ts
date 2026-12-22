@@ -858,8 +858,7 @@ export class StaffMobileController {
     });
     if (!employee) {
       throw new BadRequestException(
-        'Your employment record is not set up yet, so there are no documents on file. ' +
-          'Ask HR to complete onboarding.',
+        'HR is setting up your record. Your documents appear here once HR has finished — your RM can tell you when.',
       );
     }
     return { staff, employee };
