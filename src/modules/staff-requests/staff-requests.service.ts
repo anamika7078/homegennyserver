@@ -54,6 +54,12 @@ function strList(v: unknown): string[] {
   const arr = Array.isArray(v) ? v : String(v).split(',');
   return arr.map((x) => String(x).trim().toUpperCase()).filter(Boolean);
 }
+/** Free text items as the family wrote them (allergy names), trimmed, at most 20. */
+function textList(v: unknown): string[] {
+  if (v === undefined || v === null || v === '') return [];
+  const arr = Array.isArray(v) ? v : String(v).split(',');
+  return [...new Set(arr.map((x) => String(x).trim().slice(0, 60)).filter(Boolean))].slice(0, 20);
+}
 function num(v: unknown, field: string): number | undefined {
   if (v === undefined || v === null || v === '') return undefined;
   const n = Number(v);
@@ -148,6 +154,18 @@ export class StaffRequestsService {
       throw new BadRequestException('lat/lng are not a real location.');
     }
 
+    // WP4.2: hourly regular staff are booked until a date (R54).
+    let endDate: string | null = null;
+    if (visitType === 'REGULAR' && placementType === 'TEMPORARY') {
+      const end = dateOnly(body.end_date, 'end_date');
+      if (!end) throw new BadRequestException('Please choose until when you need hourly staff (end date).');
+      const iso = end.toISOString().slice(0, 10);
+      const start = startDate.toISOString().slice(0, 10);
+      if (iso < start) throw new BadRequestException('The end date cannot be before the start date.');
+      if ((end.getTime() - startDate.getTime()) / 86_400_000 > 366) throw new BadRequestException('Hourly staff can be booked for up to a year at a time.');
+      endDate = iso;
+    }
+
     const headcount = num(body.headcount, 'headcount') ?? 1;
     if (!Number.isInteger(headcount) || headcount < 1 || headcount > 20) {
       throw new BadRequestException('The number of staff must be between 1 and 20.');
@@ -167,7 +185,10 @@ export class StaffRequestsService {
       language: str(body.language),
       genderPref,
       headcount,
-      requirements: this.parseRequirements(series, (body.requirements ?? {}) as Record<string, unknown>),
+      requirements: {
+        ...this.parseRequirements(series, (body.requirements ?? {}) as Record<string, unknown>),
+        ...(endDate ? { end_date: endDate } : {}),
+      },
       notes: str(body.notes),
     };
   }
@@ -183,6 +204,7 @@ export class StaffRequestsService {
       if (!familySize || familySize < 1 || !Number.isInteger(familySize)) {
         throw new BadRequestException('requirements.family_size is required (how many people the cook feeds).');
       }
+      if (familySize > 30) throw new BadRequestException('A cook can be booked for up to 30 people.');
       const meals = strList(r.meals_per_day);
       if (!meals.length || meals.some((m) => !MEALS.includes(m))) {
         throw new BadRequestException(`requirements.meals_per_day is required — any of ${MEALS.join(', ')}.`);
@@ -193,12 +215,15 @@ export class StaffRequestsService {
         meals_per_day: meals,
         cuisines: strList(r.cuisines),
         health_conditions: strList(r.health_conditions),
+        // WP4.2: the household's allergies travel with the request to the RM and cook.
+        allergies: textList(r.allergies),
       };
     }
 
     // UNSKILLED_CARE / SKILLED_CARE — about the person being cared for.
     const age = num(r.patient_age, 'requirements.patient_age');
-    if (!age || age < 0 || age > 120) throw new BadRequestException('requirements.patient_age is required.');
+    if (age === undefined || age === null || Number.isNaN(age)) throw new BadRequestException('requirements.patient_age is required.');
+    if (age < 0 || age > 120) throw new BadRequestException("The patient's age must be between 0 and 120.");
     const mobility = (str(r.mobility) ?? '').toUpperCase();
     if (!MOBILITY.includes(mobility)) {
       throw new BadRequestException(`requirements.mobility is required — one of ${MOBILITY.join(', ')}.`);
@@ -220,6 +245,7 @@ export class StaffRequestsService {
       conditions: strList(r.conditions),
       medical_needs: medicalNeeds,
       night_care: r.night_care === true || r.night_care === 'true',
+      allergies: textList(r.allergies),
     };
   }
 
@@ -350,6 +376,29 @@ export class StaffRequestsService {
    * placed: the cook's dishes, or the caretaker's care needs. Checked now, with
    * the same rules they will face later.
    */
+  /**
+   * WP4.2: an activity has to fall inside the hours the staff is there, so a
+   * 08:00 walk on a 6–9 pm booking is caught at booking time. Round-the-clock
+   * staff (24 h) can do it at any time.
+   */
+  private assertActivitiesInShift(activities: { title?: string; type?: string; times?: string[] }[], startTime: string | null, shiftHours: number) {
+    if (!startTime || shiftHours >= 24 || !activities?.length) return;
+    const toMin = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+    const start = toMin(startTime);
+    const len = Math.round(shiftHours * 60);
+    const fmt = (m: number) => `${String(Math.floor((m % 1440) / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+    for (const a of activities) {
+      for (const t of a.times ?? []) {
+        if (!/^\d{2}:\d{2}$/.test(t)) continue;
+        const offset = (toMin(t) - start + 1440) % 1440;
+        if (offset > len) {
+          const name = a.title || String(a.type ?? 'Activity').toLowerCase();
+          throw new BadRequestException(`"${name}" at ${t} is outside the staff's hours (${fmt(start)}–${fmt(start + len)}). Change the time or the shift.`);
+        }
+      }
+    }
+  }
+
   private async parseHandoff(fields: ReturnType<StaffRequestsService['parseRequestBody']>, body: Record<string, unknown>, clientId: string | null) {
     let menu: Record<string, unknown> | null = null;
     let careNeeds: Record<string, unknown> | null = null;
@@ -363,6 +412,7 @@ export class StaffRequestsService {
       if (body.menu !== undefined && body.menu !== null) throw new BadRequestException('menu is for a cook request; caretakers take care_needs.');
       if (body.care_needs && typeof body.care_needs === 'object') {
         const p = await this.care.validateCareNeeds(fields.series, body.care_needs as Record<string, unknown>);
+        this.assertActivitiesInShift(p.activities as { title?: string; type?: string; times?: string[] }[], fields.startTime, fields.shiftHours);
         careNeeds = {
           patient: p.patient,
           medications: p.medications,
