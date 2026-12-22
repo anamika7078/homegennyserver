@@ -750,6 +750,15 @@ export class AuthService {
         `UPDATE users SET refresh_token_hash = $1, active_session_id = $2, last_login_at = NOW() WHERE id = $3`,
         [hash, sessionId, user.id],
       );
+      // One phone at a time (D11, QA WP3.10): a login from the app ends the
+      // account's other app sessions; website sessions are left alone.
+      if (meta?.userAgent?.startsWith('[APP]')) {
+        const ended = await this.prisma.userSession.updateMany({
+          where: { userId: user.id, id: { not: sessionId }, revokedAt: null, userAgent: { startsWith: '[APP]' } },
+          data: { revokedAt: new Date() },
+        });
+        if (ended.count) this.logger.log(`[AUTH] New phone login for ${user.phone}: ${ended.count} older phone session(s) ended`);
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       this.logger.warn(

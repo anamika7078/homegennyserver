@@ -41,24 +41,22 @@ async function bootstrap() {
   app.use(helmet({ crossOriginResourcePolicy: false }));
   app.use(compression());
 
-  // CORS - Allow localhost on any port (for Flutter Web dev) + mobile web origins
+  // CORS — only HomeGenny's own websites (QA R63, WP3.10). The old rule
+  // ended in "allow" whatever the origin, so any site could call the API from
+  // a visitor's browser. localhost is allowed outside production (dev); more
+  // origins can be named in CORS_ORIGINS (comma-separated). The mobile app
+  // sends no Origin and is not affected.
+  const extraOrigins = String(process.env.CORS_ORIGINS ?? '').split(',').map((o) => o.trim()).filter(Boolean);
   app.enableCors({
     origin: (origin, callback) => {
       if (!origin) return callback(null, true);
-      if (
-        origin.startsWith('http://localhost:') ||
-        origin.startsWith('http://127.0.0.1:') ||
-        origin.endsWith('.onrender.com') ||
-        origin.endsWith('.homegenny.com') ||
-        nodeEnv !== 'production'
-      ) {
-        return callback(null, true);
-      }
-      return callback(null, true);
+      const own = /^https:\/\/([a-z0-9-]+\.)*homegenny\.com$/i.test(origin);
+      const dev = nodeEnv !== 'production' && /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+      return callback(null, own || dev || extraOrigins.includes(origin));
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'X-Requested-With', 'x-seed-secret'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'X-Requested-With', 'x-seed-secret', 'X-HG-Client'],
   });
 
   // API versioning + global prefix
@@ -105,11 +103,18 @@ async function bootstrap() {
     .addTag('Notifications')
     .addTag('Restricted List')
     .build();
-  const document = SwaggerModule.createDocument(app, swaggerConfig);
-  SwaggerModule.setup('api/docs', app, document, {
-    useGlobalPrefix: false,
-  });
-  logger.log(`Swagger docs: http://localhost:${port}/api/docs`);
+  // Off on the live server (QA R33, WP3.10): SWAGGER_ENABLED=false there, or
+  // NODE_ENV=production without it. The full API map is not public.
+  const swaggerOn = process.env.SWAGGER_ENABLED ? process.env.SWAGGER_ENABLED === 'true' : nodeEnv !== 'production';
+  if (swaggerOn) {
+    const document = SwaggerModule.createDocument(app, swaggerConfig);
+    SwaggerModule.setup('api/docs', app, document, {
+      useGlobalPrefix: false,
+    });
+    logger.log(`Swagger docs: http://localhost:${port}/api/docs`);
+  } else {
+    logger.log('Swagger docs are off (SWAGGER_ENABLED / NODE_ENV=production)');
+  }
 
   await app.listen(port);
   logger.log(`HomeGenny API running on http://localhost:${port}/api/v1`);

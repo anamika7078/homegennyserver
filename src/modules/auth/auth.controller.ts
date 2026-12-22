@@ -92,9 +92,12 @@ export class AuthController {
   }
 
   private clientMeta(req: { ip?: string; headers?: Record<string, string | string[] | undefined> }) {
+    const ua = typeof req.headers?.['user-agent'] === 'string' ? req.headers['user-agent'] : '';
     return {
       ip: req.ip,
-      userAgent: typeof req.headers?.['user-agent'] === 'string' ? req.headers['user-agent'] : undefined,
+      // The app's sessions are marked, so a new phone login can end the old
+      // phone session (D11, QA WP3.10) without touching website sessions.
+      userAgent: this.fromMobileApp(req) ? `[APP] ${ua}`.trim() : ua || undefined,
     };
   }
 
