@@ -167,7 +167,7 @@ export class AgreementsService {
     return rows[0]?.client_id ?? null;
   }
 
-  async list(params: { staffId?: string; clientId?: string; status?: string }) {
+  async list(params: { staffId?: string; clientId?: string; status?: string; branchId?: string }) {
     if (!(await this.agreementsHasStaffColumn())) {
       const rows = await this.prisma.$queryRaw<AgreementRow[]>`
         SELECT id, type, status, client_id, signatures, created_at, updated_at
@@ -196,6 +196,8 @@ export class AgreementsService {
     if (params.staffId) where.staffId = params.staffId;
     if (params.clientId) where.clientId = params.clientId;
     if (params.status) where.status = params.status as AgreementStatus;
+    // An office user tied to a branch sees agreements of that branch's staff only.
+    if (params.branchId) where.staff = { branchId: params.branchId };
 
     const rows = await this.prisma.agreement.findMany({
       where,

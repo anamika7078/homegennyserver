@@ -16,11 +16,16 @@ export class AgreementsController {
   @Roles(UserRole.ADMIN, UserRole.BM, UserRole.RM)
   @ApiOperation({ summary: 'List agreements' })
   list(
+    @Req() req: { user: { id: string; role: string; branchId?: string | null } },
     @Query('staffId') staffId?: string,
     @Query('clientId') clientId?: string,
     @Query('status') status?: string,
+    @Query('staff_id') staffIdSnake?: string,
+    @Query('client_id') clientIdSnake?: string,
   ) {
-    return this.agreementsService.list({ staffId, clientId, status });
+    // Both spellings are accepted (QA R9). RM and BM see their own branch only; ADMIN sees all.
+    const branchId = req.user?.role !== 'ADMIN' ? req.user?.branchId ?? undefined : undefined;
+    return this.agreementsService.list({ staffId: staffId || staffIdSnake, clientId: clientId || clientIdSnake, status, branchId });
   }
 
   @Post()
