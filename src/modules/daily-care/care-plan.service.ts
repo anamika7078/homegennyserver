@@ -109,8 +109,8 @@ export const BP_HARD_LIMITS = { systolic: { min: 50, max: 260 }, diastolic: { mi
 function assertPossible(type: string, n: number, label: string) {
   const lim = VITAL_HARD_LIMITS[type];
   if (lim && (n < lim.min || n > lim.max)) {
-    const hint = type === 'TEMP' ? ' (30–45 °C). Enter the temperature in °F' : '';
-    throw new BadRequestException(`${label} must be between ${lim.min} and ${lim.max} ${lim.unit}${hint}. Check the reading and enter it again.`);
+    const hint = type === 'TEMP' ? ' (30–45 °C). Enter it in °F' : '. Check the reading and enter it again';
+    throw new BadRequestException(`${label} must be between ${lim.min} and ${lim.max} ${lim.unit}${hint}.`);
   }
 }
 function assertPossibleBp(sys: number, dia: number) {
