@@ -500,6 +500,8 @@ export class StaffMobileController {
       const incentive = group.reduce((s, r) => s + num(r.incentive), 0);
       const incentiveEsic = group.reduce((s, r) => s + num(r.incentiveEsicEmployee), 0);
       const recovery = group.reduce((s, r) => s + num(r.advanceRecovery), 0);
+      const otHours = group.reduce((s, r) => s + num((r as { overtimeHours?: unknown }).overtimeHours), 0);
+      const otAmount = group.reduce((s, r) => s + num((r as { overtimeAmount?: unknown }).overtimeAmount), 0);
       const round2 = (n: number) => Math.round(n * 100) / 100;
 
       return {
@@ -508,6 +510,9 @@ export class StaffMobileController {
         pending_houses: heldIn(group[0].periodMonth, group[0].periodYear),
         days_worked: group.reduce((s, r) => s + Number(r.shiftDays ?? 0), 0),
         gross_salary: round2(gross),
+        /** Overtime (D5, WP3.5): already inside gross_salary, shown on its own line. */
+        overtime_hours: round2(otHours),
+        overtime_amount: round2(otAmount),
         esic_employee: round2(esic + incentiveEsic),
         pf_employee: round2(pf),
         // ESIC + PF. Read as gross − net, this went negative once arrears

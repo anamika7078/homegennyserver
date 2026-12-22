@@ -668,16 +668,49 @@ export class PayrollService {
         summary.days_in_month,
       );
     }
+    // Overtime (D5, QA WP3.5): the hours recorded on the days as overtime,
+    // paid — and billed — at 1× the hourly equivalent. Before, an overtime
+    // day counted as one normal day and its extra hours were never paid.
+    const [ot] = await this.dataSource.query<{ hours: string }[]>(
+      `SELECT COALESCE(SUM(overtime_hours), 0)::text AS hours
+         FROM staff_daily_attendance
+        WHERE placement_id = $1 AND attendance_date BETWEEN $2::date AND $3::date
+          AND status IN ('PRESENT','HALF_DAY','OVERTIME') AND COALESCE(overtime_hours, 0) > 0`,
+      [placementId, range.from, range.to],
+    );
+    const overtimeHours = round2(Number(ot?.hours ?? 0));
+    const shiftHours = p.shift_hours != null && parseFloat(p.shift_hours) > 0 ? parseFloat(p.shift_hours) : isPerDuty ? 24 : 8;
+    let otRate = 0;
+    let otFeeRate = 0;
+    if (overtimeHours > 0) {
+      if (isPerDuty) {
+        otRate = dutyRate / 24;
+        otFeeRate = Math.max(0, dutyBillingRate - dutyRate) / 24;
+      } else if (isHourly) {
+        otRate = hourlyRate;
+        otFeeRate = hourlyFee;
+      } else {
+        otRate = monthlySalary / (summary.days_in_month * shiftHours);
+        otFeeRate = monthlyFee / (summary.days_in_month * shiftHours);
+      }
+    }
+    const overtimeAmount = round2(overtimeHours * otRate);
+    const overtimeFee = round2(overtimeHours * otFeeRate);
+    // PF is on the agreed wage, not on overtime: the base is fixed before it is added.
+    const grossBeforeOvertime = proratedGross;
+    proratedGross = round2(proratedGross + overtimeAmount);
+    proratedFee = round2(proratedFee + overtimeFee);
+
     // PF follows the base agreed with the client, pro-rated the same way the
     // salary is. Without a wage breakup the whole wage is the base. See F-20.
     // An hourly placement has no agreed monthly base to pro-rate, so the hours
     // earned are the base.
     const agreedPfBase = pfBaseFromPlacementMetadata(p.metadata);
     const proratedPfBase = isHourly || isPerDuty
-      ? undefined
+      ? (overtimeAmount > 0 ? grossBeforeOvertime : undefined)
       : agreedPfBase != null
         ? this.calculateProratedGross(agreedPfBase, summary.billable_days, summary.days_in_month)
-        : undefined;
+        : overtimeAmount > 0 ? grossBeforeOvertime : undefined;
     const rates = ratesFromPlacementMetadata(p.metadata);
 
     // Statutory once on the month's earnings, then this client's share — and,
@@ -781,6 +814,11 @@ export class PayrollService {
       pf_applicable: p.pf_applicable !== false,
       ...summary,
       prorated_gross: proratedGross,
+      /** Overtime in the period (D5: 1× the hourly equivalent); included in prorated_gross. */
+      overtime_hours: overtimeHours,
+      overtime_rate: round2(otRate),
+      overtime_amount: overtimeAmount,
+      overtime_fee: overtimeFee,
       // The fee actually billed. For per-duty it is only known once the
       // statutory is settled, so it is read back from the final calculation.
       prorated_management_fee: isPerDuty ? calc.managementFee : proratedFee,
@@ -972,7 +1010,8 @@ export class PayrollService {
                prorated_management_fee?: number;
                rate_basis?: string; duties?: number | null;
                duty_rate?: number | null; duty_billing_rate?: number | null;
-               period_from?: string; period_to?: string },
+               period_from?: string; period_to?: string;
+               overtime_hours?: number; overtime_amount?: number },
     calc: PayrollCalculation,
   ) {
     const isHourly = preview.rate_basis
@@ -985,9 +1024,10 @@ export class PayrollService {
           gross_salary, deductions, net_salary,
           esic_employer, esic_employee, pf_employer, pf_employee,
           placement_type, hours_worked, hourly_rate, hourly_fee, management_fee,
-          rate_basis, duties, duty_rate, duty_billing_rate, period_from, period_to)
+          rate_basis, duties, duty_rate, duty_billing_rate, period_from, period_to,
+          overtime_hours, overtime_amount)
        VALUES (gen_random_uuid(), $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,
-               $13,$14,$15,$16,$17,$18,$19,$20,$21, $22::date, $23::date) RETURNING *`,
+               $13,$14,$15,$16,$17,$18,$19,$20,$21, $22::date, $23::date, $24, $25) RETURNING *`,
       [
         placementId,
         staffId,
@@ -1013,6 +1053,8 @@ export class PayrollService {
         // Null falls back to the whole month (trg_payroll_records_fill_period).
         preview.period_from ?? null,
         preview.period_to ?? null,
+        preview.overtime_hours ?? 0,
+        preview.overtime_amount ?? 0,
       ],
     );
   }

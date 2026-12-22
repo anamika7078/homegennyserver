@@ -37,6 +37,7 @@
     "test:onboarding": "node scratch/_live_test_onboarding.js",
     "migrate:account-deletion": "node scratch/_account_deletion_migration.js",
     "migrate:qafix-p2": "node scratch/_qafix_p2_migration.js",
+    "migrate:qafix-p3": "node scratch/_qafix_p3_migration.js",
     "migrate:snapshot": "node scratch/_snapshot_shift_start_migration.js",
     "migrate:registration": "node scratch/_mobile_only_registration_migration.js",
     "test:rm": "node scratch/_live_test_rm_pipeline.js && node scratch/_live_test_rm_placement.js && node scratch/_live_test_rm_holds.js && node scratch/_live_test_f2_placement_type.js && node scratch/_live_test_rm_hold_deploy_gate.js && node scratch/_live_test_rm_hold_video_cert.js",

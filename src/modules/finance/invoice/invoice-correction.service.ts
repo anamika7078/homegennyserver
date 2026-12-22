@@ -26,6 +26,7 @@ const MIN_REASON = 10;
  * Salary is never clawed back, so a row that has been paid is never voided;
  * that correction is a credit note.
  */
+import { assertPeriodApproved } from '../../../common/finance/period-approval';
 @Injectable()
 export class InvoiceCorrectionService {
   private readonly logger = new Logger(InvoiceCorrectionService.name);
@@ -364,6 +365,24 @@ export class InvoiceCorrectionService {
         `There is nothing to pay for ${formatPeriod(period)} any more — attendance for those days has been removed. ` +
           (r.invoice_number ? `Reject invoice ${r.invoice_number} instead.` : 'Leave it, or ask Finance to cancel it.'),
       );
+    }
+
+    // The draft invoice has to rebuild after the row is voided, so whatever
+    // would stop that is checked first (found 2026-12-23: the week-approval
+    // gate refused the rebuild after the row was already gone, leaving a
+    // draft invoice for pay that no longer existed).
+    if (r.client_invoice_id) {
+      const [inv] = await this.dataSource.query(
+        `SELECT ci.client_id, fc.state,
+                COALESCE(ci.period_from, make_date(ci.period_year, ci.period_month, 1))::text AS period_from,
+                COALESCE(ci.period_to, (make_date(ci.period_year, ci.period_month, 1) + INTERVAL '1 month - 1 day')::date)::text AS period_to
+           FROM client_invoices ci LEFT JOIN finance_customers fc ON fc.id = ci.client_id WHERE ci.id = $1`,
+        [r.client_invoice_id],
+      ) as { client_id: string; state: string | null; period_from: string; period_to: string }[];
+      if (inv) {
+        if (!inv.state) throw new BadRequestException('The client has no state on record, so the invoice cannot be rebuilt. Fix the state on the Customers page first.');
+        await assertPeriodApproved(this.dataSource, inv.client_id, inv.period_from, inv.period_to);
+      }
     }
 
     await this.dataSource.transaction((m) => this.voidRows(m, [r.id], 'RERUN', text, actorId));

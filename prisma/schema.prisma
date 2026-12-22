@@ -683,6 +683,11 @@ model PayrollRecord {
   /// An advance recovered from this row's net, shown on the slip as its own line.
   advanceRecovery     Decimal @default(0) @map("advance_recovery") @db.Decimal(12, 2)
   advanceRecoveryNote String? @map("advance_recovery_note")
+  /// Overtime hours in the period and their pay at 1× the hourly equivalent
+  /// (D5, QA WP3.5) — part of gross_salary, kept apart so the slip and the
+  /// invoice can show them. Added by migrate:qafix-p3.
+  overtimeHours       Decimal @default(0) @map("overtime_hours") @db.Decimal(6, 1)
+  overtimeAmount      Decimal @default(0) @map("overtime_amount") @db.Decimal(12, 2)
   placement         Placement @relation(fields: [placementId], references: [id])
 
   @@map("payroll_records")

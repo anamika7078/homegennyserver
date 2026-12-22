@@ -1364,6 +1364,26 @@ export class RmService {
       orderBy: { updatedAt: 'desc' },
       select: { status: true },
     });
+    // Overtime on a day the staff member checked in themselves (D5, QA
+    // WP3.5): the RM records the extra hours on that day without replacing
+    // the staff member's own check-in (its source and the family's answer stay).
+    if (ownShift && ownShift.status === 'APPROVED' && body.status === 'OVERTIME' && Number(body.overtime_hours) > 0) {
+      const day = await this.prisma.staffDailyAttendance.findUnique({
+        where: { staffId_placementId_attendanceDate: { staffId: body.staff_id, placementId: placement.id, attendanceDate } },
+      });
+      if (day) {
+        const hours = Math.round(Number(body.overtime_hours) * 10) / 10;
+        if (hours > 16) throw new BadRequestException('Overtime hours must be at most 16 in a day.');
+        const updated = await this.prisma.staffDailyAttendance.update({
+          where: { id: day.id },
+          data: {
+            status: 'OVERTIME', overtimeHours: hours,
+            notes: [day.notes, `Overtime ${hours} h recorded by the RM`].filter(Boolean).join(' · '),
+          },
+        });
+        return { ...updated, overtime_hours: Number(updated.overtimeHours ?? 0), staff_id: body.staff_id, date: body.date };
+      }
+    }
     if (ownShift && ownShift.status !== 'REJECTED') {
       throw new BadRequestException(
         `Staff already has a ${ownShift.status.toLowerCase()} self-check-in for this date — ` +

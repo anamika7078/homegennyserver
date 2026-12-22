@@ -12,6 +12,9 @@ import { releaseInvoicePayroll } from '../../../common/finance/payroll-release';
 import { PayrollService } from '../../payroll/payroll.service';
 
 interface PayrollLine {
+  /** Overtime in the row (WP3.5), part of gross_salary. */
+  overtime_hours?: string | null;
+  overtime_amount?: string | null;
   payroll_id: string;
   placement_id: string;
   staff_id: string;
@@ -109,6 +112,7 @@ export class ConsolidatedInvoiceService {
               pr.placement_type, pr.hours_worked, pr.hourly_rate,
               pr.rate_basis, pr.duties, pr.duty_rate,
               pr.period_from, pr.period_to,
+              pr.overtime_hours, pr.overtime_amount,
               p.management_fee,
               COALESCE(p.trial_start_date, p.confirmed_at::date) AS placement_start
        FROM payroll_records pr
@@ -151,11 +155,22 @@ export class ConsolidatedInvoiceService {
       // Every line is taxable now. Marking the wage lines exempt was the old
       // pure-agent reading, and it would leave the document's own tax
       // breakdown disagreeing with the tax actually charged.
+      // Overtime on its own line (D5, QA WP3.5): the hours and the rate, so
+      // the family can check it; the salary line is the regular pay.
+      const otAmount = round2(parseFloat(l.overtime_amount ?? '0'));
+      const otHours = Number(l.overtime_hours ?? 0);
       items.push({
         ...base,
         description: `${l.staff_name} — Staff Salary (${this.workingFor(l, month, year)}${this.lateNote(l, range)})`,
-        amount: salary, is_taxable: true, sort_order: order++,
+        amount: round2(salary - otAmount), is_taxable: true, sort_order: order++,
       });
+      if (otAmount > 0) {
+        items.push({
+          ...base,
+          description: `${l.staff_name} — Overtime (${otHours} h at ₹${round2(otAmount / otHours).toLocaleString('en-IN')}/h)`,
+          amount: otAmount, is_taxable: true, sort_order: order++,
+        });
+      }
       // Not "> 0": when a month is billed in parts, a later part can carry a
       // small negative true-up, and leaving it off would break the total.
       if (esic !== 0) items.push({ ...base, description: `${l.staff_name} — Employer ESIC`, amount: esic, is_taxable: true, sort_order: order++ });

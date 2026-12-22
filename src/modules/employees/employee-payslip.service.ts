@@ -29,6 +29,9 @@ export interface UnifiedPayslip {
   incentive?: number;
   incentiveEsic?: number;
   advanceRecovery?: number;
+  /** Overtime hours and their pay (D5, WP3.5): already inside grossSalary. */
+  overtimeHours?: number;
+  overtimeAmount?: number;
   status: string;
   payslipNumber: string | null;
   storedPdfUrl: string | null;
@@ -127,6 +130,7 @@ export class EmployeePayslipService {
       disbursedAt: Date | null; createdAt: Date | null; placementId: string | null;
       placementType?: string | null; hoursWorked?: unknown; arrears?: unknown;
       incentive?: unknown; incentiveEsicEmployee?: unknown; advanceRecovery?: unknown;
+      overtimeHours?: unknown; overtimeAmount?: unknown;
     }[],
   ): Promise<UnifiedPayslip[]> {
     if (!rows.length) return [];
@@ -179,6 +183,8 @@ export class EmployeePayslipService {
         incentive: round2(group.reduce((s, r) => s + num(r.incentive), 0)),
         incentiveEsic: round2(group.reduce((s, r) => s + num(r.incentiveEsicEmployee), 0)),
         advanceRecovery: round2(group.reduce((s, r) => s + num(r.advanceRecovery), 0)),
+        overtimeHours: round2(group.reduce((s, r) => s + num(r.overtimeHours), 0)),
+        overtimeAmount: round2(group.reduce((s, r) => s + num(r.overtimeAmount), 0)),
         // The payroll's own status (WP3.4). Not paid until every client's share is.
         status: slipStatus(group as never),
         payslipNumber: null,
@@ -625,6 +631,13 @@ export class EmployeePayslipService {
         [...EARNING_COMPONENTS.map((c) => inr(reg.scale[c.key])), inr(reg.scaleTotal)]);
       gridRow('WAGE EARNED',
         [...EARNING_COMPONENTS.map((c) => inr(reg.earned[c.key])), inr(reg.earnedTotal)], { bold: true });
+      // Overtime is inside the wage earned; named so the slip can be checked (D5, WP3.5).
+      if ((slip.overtimeAmount ?? 0) > 0) {
+        doc.font('Helvetica').fontSize(7.5).fillColor('#000').text(
+          `Wage earned includes overtime: ${slip.overtimeHours} h = ${inr(slip.overtimeAmount!)}`,
+          left + 110, doc.y, { width: width - 110 },
+        );
+      }
       doc.moveDown(0.5);
 
       const dedLabels: string[] = [...DEDUCTION_COMPONENTS.map((c) => c.label), 'TOTAL DEDN'];
