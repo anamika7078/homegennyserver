@@ -7,6 +7,9 @@ import { AuthUser } from '../../common/guards/branch-scope.util';
 import { addDays, dbDate, istNow, parseDate } from '../daily-care/care-access.service';
 import { FAR_METERS, metersBetween } from '../daily-care/checkins.service';
 import { CarePlanService } from '../daily-care/care-plan.service';
+import { CareFilesService } from '../daily-care/care-files.service';
+import { AppConfigService } from '../health/app-config.service';
+import { ShiftVisit, onDutyAt, visitsOf, workedHoursOf, workedMsOf } from './shift-visits';
 
 /**
  * Check-in / check-out, location during the shift, and what the client sees of
@@ -76,6 +79,26 @@ function optPoint(lat: unknown, lng: unknown, field = 'latitude/longitude'): Poi
   }
   return { lat: a, lng: b };
 }
+/**
+ * The check-in / check-out point. Missing (location refused or not found) is
+ * allowed and held for the RM (D2); anything sent must be a real number, so
+ * "north" is refused instead of being saved as "no location" (QA R2).
+ */
+function shiftPoint(lat: unknown, lng: unknown): Point | null {
+  const sent = (v: unknown) => !(v === null || v === undefined || v === '');
+  for (const [v, name] of [[lat, 'latitude'], [lng, 'longitude']] as const) {
+    if (sent(v) && (typeof v === 'boolean' || num(v) === null)) {
+      throw new BadRequestException(`${name} must be a number, as the phone's GPS gives it.`);
+    }
+  }
+  return optPoint(lat, lng);
+}
+/** Why a check-in or check-out waits for the RM: away from the house (D1) or no location (D2). */
+type Hold = 'FAR' | 'NO_LOCATION' | null;
+function holdOf(point: Point | null, distance: number | null): Hold {
+  if (!point) return 'NO_LOCATION';
+  return distance !== null && distance > FAR_METERS ? 'FAR' : null;
+}
 /** 8:02 AM, in IST. */
 function clock(d: Date): string {
   return d.toLocaleTimeString('en-US', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit', hour12: true });
@@ -112,7 +135,30 @@ export class TrackingService {
     private readonly prisma: PrismaService,
     private readonly documents: DocumentsService,
     private readonly care: CarePlanService,
+    private readonly files: CareFilesService,
+    private readonly appConfig: AppConfigService,
   ) {}
+
+  /**
+   * The day stops being billable while its shift waits for the RM: the staff
+   * app's row goes (only one the family has not confirmed yet). Approving the
+   * shift puts it back (RmService.reviewShift).
+   */
+  private async unbill(staffId: string, placementId: string, day: Date) {
+    await this.prisma.staffDailyAttendance
+      .deleteMany({ where: { staffId, placementId, attendanceDate: day, source: 'STAFF_APP', clientStatus: 'PENDING' } })
+      .catch((e) => this.logger.warn(`unbill held shift failed: ${e.message}`));
+  }
+
+  /** The camera selfie of a check-in or check-out, kept with the shift (WP2.1). */
+  private async selfie(userId: string, placementId: string, file: Express.Multer.File | undefined, which: 'IN' | 'OUT') {
+    const required = which === 'IN' && (await this.appConfig.all()).features.checkin_selfie;
+    if (!file) {
+      if (required) throw new BadRequestException('Take a selfie with the camera to check in.');
+      return null;
+    }
+    return this.files.storeShiftSelfie(userId, placementId, file, which);
+  }
 
   // ── helpers ───────────────────────────────────────────────────────────────
 
@@ -242,10 +288,14 @@ export class TrackingService {
       const placement = shift.placementId
         ? await this.prisma.placement.findUnique({ where: { id: shift.placementId }, select: { shiftHours: true } })
         : null;
-      const end = new Date(shift.checkInAt!.getTime() + Number(placement?.shiftHours ?? 8) * 3_600_000);
+      const visits = visitsOf(shift);
+      const last = visits[visits.length - 1];
+      const from = last ? Date.parse(last.in) : shift.checkInAt!.getTime();
+      const end = new Date(from + Number(placement?.shiftHours ?? 8) * 3_600_000);
+      if (last && !last.out) Object.assign(last, { out: end.toISOString(), auto_closed: true });
       await this.prisma.shiftLog.update({
         where: { id: shift.id },
-        data: { checkOutAt: end, metadata: { ...(meta(shift) as object), auto_closed: true, auto_closed_at: new Date().toISOString() } },
+        data: { checkOutAt: end, metadata: { ...(meta(shift) as object), visits: visits as unknown as Prisma.InputJsonArray, auto_closed: true, auto_closed_at: new Date().toISOString() } },
       });
     }
   }
@@ -261,6 +311,8 @@ export class TrackingService {
    */
   async markLiveInDays(shift: ShiftLog, actorId?: string): Promise<number> {
     if (!shift.checkInAt || !shift.placementId) return 0;
+    // A stay waiting for the RM is not billed until it is approved.
+    if (shift.status !== 'APPROVED') return 0;
     const placement = await this.prisma.placement.findUnique({ where: { id: shift.placementId } });
     if (!placement || !this.isLiveIn(placement)) return 0;
     const start = shift.shiftDate.toISOString().slice(0, 10);
@@ -270,7 +322,8 @@ export class TrackingService {
       const d = addDays(start, i);
       const noon = Date.parse(`${d}T00:00:00Z`) + NOON_IST_UTC_MS;
       if (noon > until) break;
-      if (noon >= shift.checkInAt.getTime()) days.push(d);
+      // On duty at noon: inside one of the day's visits, not in a break between two.
+      if (noon >= shift.checkInAt.getTime() && onDutyAt(shift, noon)) days.push(d);
     }
     if (!days.length) return 0;
     const res = await this.prisma.staffDailyAttendance.createMany({
@@ -340,11 +393,11 @@ export class TrackingService {
     return { date: today, checked_in_at: open?.placementId ?? null, location_interval_sec: LOCATION_INTERVAL_SEC, placements: items };
   }
 
-  async checkIn(userId: string, body: Record<string, unknown>) {
+  async checkIn(userId: string, body: Record<string, unknown>, selfieFile?: Express.Multer.File) {
     const staff = await this.staffOf(userId);
     const today = istNow().date;
     const day = dbDate(today);
-    const point = optPoint(body.latitude ?? body.lat, body.longitude ?? body.lng);
+    const point = shiftPoint(body.latitude ?? body.lat, body.longitude ?? body.lng);
     const wanted = body.placement_id ? String(body.placement_id) : null;
 
     const { ok, all } = await this.checkInable(staff.id, today);
@@ -389,6 +442,7 @@ export class TrackingService {
 
     const home = await this.homeOf(placement);
     const distance = point && home ? metersBetween(point, home) : null;
+    const hold = holdOf(point, distance);
     const now = new Date();
 
     let shift: ShiftLog;
@@ -398,19 +452,37 @@ export class TrackingService {
       shift = open;
       already = true;
     } else {
+      const selfieId = await this.selfie(userId, placement.id, selfieFile, 'IN');
       const existing = await this.prisma.shiftLog.findFirst({ where: { staffId: staff.id, placementId: placement.id, shiftDate: day } });
-      const metaPatch = { check_in_distance_m: distance } as Prisma.InputJsonObject;
+      // Away from the house, or no location: the RM decides (D1, D2). Until then
+      // the day is not billable and the family is not asked to confirm it.
+      const status = hold ? 'PENDING' : 'APPROVED';
+      const visit: ShiftVisit = {
+        in: now.toISOString(), out: null,
+        in_lat: point?.lat ?? null, in_lng: point?.lng ?? null,
+        in_distance_m: distance, in_hold: hold, in_selfie_id: selfieId,
+      };
+      const metaPatch = { check_in_distance_m: distance, check_in_hold: hold, check_in_selfie_id: selfieId, visits: [visit] } as unknown as Prisma.InputJsonObject;
       if (existing?.checkInAt) {
-        // Back at the same house after checking out (e.g. after lunch): reopen the day,
-        // keeping the first check-in so the hours run from it.
+        // Back at the same house after checking out (e.g. after lunch): a new
+        // visit of the same day (WP2.2). The earlier visits keep their own
+        // times, so the break between them is not paid. A day already
+        // waiting for the RM keeps waiting; the family's answer on the
+        // earlier part of the day is kept.
+        const visits = [...visitsOf(existing), visit];
         shift = await this.prisma.shiftLog.update({
           where: { id: existing.id },
-          data: { checkOutAt: null, checkOutLat: null, checkOutLng: null, status: 'APPROVED', metadata: { ...(meta(existing) as object), reopened_at: now.toISOString() } },
+          data: {
+            checkOutAt: null, checkOutLat: null, checkOutLng: null,
+            // A day the RM rejected or kept aside goes back to them with the new visit.
+            status: hold || existing.status !== 'APPROVED' ? 'PENDING' : 'APPROVED',
+            metadata: { ...(meta(existing) as object), reopened_at: now.toISOString(), visits: visits as unknown as Prisma.InputJsonArray },
+          },
         });
       } else if (existing) {
         shift = await this.prisma.shiftLog.update({
           where: { id: existing.id },
-          data: { checkInAt: now, checkInLat: point?.lat, checkInLng: point?.lng, status: 'APPROVED', metadata: { ...(meta(existing) as object), ...metaPatch } },
+          data: { checkInAt: now, checkInLat: point?.lat, checkInLng: point?.lng, status, metadata: { ...(meta(existing) as object), ...metaPatch } },
         });
       } else {
         shift = await this.prisma.shiftLog.create({
@@ -421,16 +493,17 @@ export class TrackingService {
             checkInAt: now,
             checkInLat: point?.lat,
             checkInLng: point?.lng,
-            status: 'APPROVED',
+            status,
             metadata: metaPatch,
           },
         });
       }
 
-      // Attendance is billable the moment staff checks in — the same sync
-      // reviewShift() does on APPROVED. Keyed by placement: the day belongs to
-      // the client whose invoice carries it.
-      await this.prisma.staffDailyAttendance
+      // An approved check-in is billable at once — the same sync reviewShift()
+      // does on APPROVED. Keyed by placement: the day belongs to the client
+      // whose invoice carries it. A held one waits for the RM.
+      if (shift.status !== 'APPROVED') await this.unbill(staff.id, placement.id, shift.shiftDate);
+      else await this.prisma.staffDailyAttendance
         .upsert({
           where: { staffId_placementId_attendanceDate: { staffId: staff.id, placementId: placement.id, attendanceDate: day } },
           // From the staff app, so the client confirms it (M1). An HR or RM
@@ -450,19 +523,24 @@ export class TrackingService {
         'STAFF_CHECKED_IN',
         { placement_id: placement.id, staff_id: staff.id, shift_id: shift.id },
       );
-      if (distance !== null && distance > FAR_METERS) {
+      if (hold) {
+        // The RM is told in both cases (today nobody was told when the location was missing).
         await this.notify(
           [placement.rmId ?? staff.assignedRmId],
-          'Check-in away from home',
-          `${staff.fullName} checked in ${howFar(distance)} at ${client?.customerName ?? 'the client'}.`,
-          'STAFF_CHECKIN_FAR',
+          hold === 'FAR' ? 'Check-in away from home: review it' : 'Check-in without location: review it',
+          hold === 'FAR'
+            ? `${staff.fullName} checked in ${howFar(distance)} at ${client?.customerName ?? 'the client'}. Approve or reject it under Shifts.`
+            : `${staff.fullName} checked in at ${client?.customerName ?? 'the client'} without a location. Approve or reject it under Shifts.`,
+          hold === 'FAR' ? 'STAFF_CHECKIN_FAR' : 'STAFF_CHECKIN_NO_LOCATION',
           { placement_id: placement.id, staff_id: staff.id, shift_id: shift.id, distance_m: distance },
         );
       }
     }
 
-    // A caretaker's check-in opens today's patient check-in photo task (C4).
-    const patientTask = already ? null : await this.care.onCheckIn(placement.id).catch((e) => {
+    // A caretaker's check-in opens today's patient check-in photo task (C4) —
+    // once a day: a second visit does not ask for the patient photo again.
+    const secondVisit = visitsOf(shift).length > 1;
+    const patientTask = already || secondVisit ? null : await this.care.onCheckIn(placement.id).catch((e) => {
       this.logger.warn(`patient check-in task: ${e.message}`);
       return null;
     });
@@ -479,16 +557,26 @@ export class TrackingService {
       longitude: point?.lng ?? null,
       distance_m: distance,
       at_home: distance === null ? null : distance <= FAR_METERS,
+      // APPROVED, or PENDING while the RM reviews it (away from the house / no location).
+      visit_number: visitsOf(shift).length,
+      ask_patient_photo: !secondVisit,
+      review: shift.status,
+      hold_reason: already ? ((visitsOf(shift).at(-1)?.in_hold as Hold) ?? null) : hold,
+      review_message: shift.status === 'PENDING'
+        ? hold === 'FAR' || (already && visitsOf(shift).at(-1)?.in_hold === 'FAR')
+          ? `You are ${howFar(distance) ?? 'away from the house'}. Your RM will review this check-in.`
+          : 'Your location could not be read. Your RM will review this check-in.'
+        : null,
       timestamp: shift.checkInAt?.toISOString(),
       location_interval_sec: LOCATION_INTERVAL_SEC,
     };
   }
 
-  async checkOut(userId: string, body: Record<string, unknown>) {
+  async checkOut(userId: string, body: Record<string, unknown>, selfieFile?: Express.Multer.File) {
     const staff = await this.staffOf(userId);
     const today = istNow().date;
     const day = dbDate(today);
-    const point = optPoint(body.latitude ?? body.lat, body.longitude ?? body.lng);
+    const point = shiftPoint(body.latitude ?? body.lat, body.longitude ?? body.lng);
     const open = await this.openShift(staff.id, body.placement_id ? String(body.placement_id) : undefined);
     if (!open) {
       const done = await this.prisma.shiftLog.findFirst({ where: { staffId: staff.id, shiftDate: day, checkOutAt: { not: null } } });
@@ -498,20 +586,48 @@ export class TrackingService {
     const placement = open.placementId ? await this.prisma.placement.findUnique({ where: { id: open.placementId } }) : null;
     const home = placement ? await this.homeOf(placement) : null;
     const distance = point && home ? metersBetween(point, home) : null;
+    // Same rule as the check-in: a far check-out, or one without a location, waits for the RM.
+    const hold = holdOf(point, distance);
+    const selfieId = open.placementId ? await this.selfie(userId, open.placementId, selfieFile, 'OUT') : null;
+    // Close the open visit of the day (WP2.2).
+    const visits = visitsOf(open);
+    const last = visits[visits.length - 1];
+    if (last && !last.out) {
+      Object.assign(last, {
+        out: now.toISOString(), out_lat: point?.lat ?? null, out_lng: point?.lng ?? null,
+        out_distance_m: distance, out_hold: hold, out_selfie_id: selfieId,
+      });
+    }
     const shift = await this.prisma.shiftLog.update({
       where: { id: open.id },
       data: {
         checkOutAt: now,
         checkOutLat: point?.lat,
         checkOutLng: point?.lng,
-        metadata: { ...(meta(open) as object), check_out_distance_m: distance, away_notified: false },
+        ...(hold && open.status === 'APPROVED' ? { status: 'PENDING' as const } : {}),
+        metadata: {
+          ...(meta(open) as object),
+          check_out_distance_m: distance, check_out_hold: hold, check_out_selfie_id: selfieId, away_notified: false,
+          visits: visits as unknown as Prisma.InputJsonArray,
+        },
       },
     });
-    const workedMs = now.getTime() - (open.checkInAt ?? now).getTime();
+    if (hold && placement) {
+      await this.unbill(staff.id, placement.id, open.shiftDate);
+      await this.notify(
+        [placement.rmId ?? staff.assignedRmId],
+        hold === 'FAR' ? 'Check-out away from home: review it' : 'Check-out without location: review it',
+        `${staff.fullName} checked out ${hold === 'FAR' ? howFar(distance) : 'without a location'} at ${clock(now)}. Approve or reject the shift under Shifts.`,
+        hold === 'FAR' ? 'STAFF_CHECKOUT_FAR' : 'STAFF_CHECKOUT_NO_LOCATION',
+        { placement_id: placement.id, staff_id: staff.id, shift_id: shift.id, distance_m: distance },
+      );
+    }
+    // The visits added up — a break between two visits is not work.
+    const workedMs = workedMsOf(shift, now.getTime());
 
     // An hourly placement is billed on the hours worked, so the day carries them.
-    if (placement?.placementType === 'TEMPORARY') {
-      const hours = Math.round((workedMs / 3_600_000) * 10) / 10;
+    if (placement?.placementType === 'TEMPORARY' && shift.status === 'APPROVED') {
+      const hours = workedHoursOf(shift, now.getTime());
       await this.prisma.staffDailyAttendance
         // On the day the shift began — a night shift's hours belong to the evening it started.
         .updateMany({ where: { staffId: staff.id, placementId: placement.id, attendanceDate: open.shiftDate }, data: { hoursWorked: Math.min(hours, 99.9) } })
@@ -543,6 +659,10 @@ export class TrackingService {
       longitude: point?.lng ?? null,
       distance_m: distance,
       worked: duration(workedMs),
+      visits: visitsOf(shift).map((v) => ({ in: v.in, out: v.out })),
+      review: shift.status,
+      hold_reason: hold,
+      review_message: shift.status === 'PENDING' ? 'Your RM will review this shift before it counts.' : null,
       live_in_days_marked: liveInDays,
       timestamp: shift.checkOutAt?.toISOString(),
     };
@@ -770,7 +890,8 @@ export class TrackingService {
         status: s.checkInAt && s.status !== 'REJECTED' ? 'PRESENT' : 'ABSENT',
         checkIn: s.checkInAt?.toISOString() ?? null,
         checkOut: s.checkOutAt?.toISOString() ?? null,
-        worked: s.checkInAt && s.checkOutAt ? duration(s.checkOutAt.getTime() - s.checkInAt.getTime()) : null,
+        worked: s.checkInAt && s.checkOutAt ? duration(workedMsOf(s)) : null,
+        visits: visitsOf(s).map((v) => ({ in: v.in, out: v.out })),
       })),
     };
   }

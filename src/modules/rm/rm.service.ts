@@ -13,6 +13,8 @@ import { PipelineFsmService, PipelineStage as FsmStage } from '../pipeline/pipel
 import { AuthUser, resolveStaffScope, assertStaffAccess } from '../../common/guards/branch-scope.util';
 import { toStaffDto, parseCreateStaffBody, mapSeriesFromShort, mapSeriesToShort } from '../../common/mappers/staff.mapper';
 import { StaffService } from '../staff/staff.service';
+import { TrackingService } from '../tracking/tracking.service';
+import { heldVisit, visitsOf, workedHoursOf } from '../tracking/shift-visits';
 import { PayrollService } from '../payroll/payroll.service';
 import { UserProvisioningService } from '../auth/user-provisioning.service';
 import { FinanceCustomerService } from '../finance/customer/customer.service';
@@ -72,6 +74,7 @@ export class RmService {
     private readonly payroll: PayrollService,
     private readonly userProvisioning: UserProvisioningService,
     private readonly customers: FinanceCustomerService,
+    private readonly tracking: TrackingService,
   ) {}
 
   private staffWhere(scope: ReturnType<typeof resolveStaffScope>): Prisma.StaffApplicantWhereInput {
@@ -697,22 +700,69 @@ export class RmService {
     });
   }
 
+  /**
+   * Shift logs for the RM's Shifts page (QA_FIX_PLAN WP2.1).
+   * status = PENDING | APPROVED | REJECTED | FLAGGED, or HELD for every shift
+   * that was away from the house or had no location (whatever its status).
+   * Each row carries the client, the distances and the selfie links.
+   */
   async listShiftLogs(user: AuthUser, status?: string) {
     const scope = resolveStaffScope(user, {});
-    return this.prisma.shiftLog.findMany({
+    const held = status?.toUpperCase() === 'HELD';
+    const wanted = !held && status ? status.toUpperCase() : null;
+    if (wanted && !['PENDING', 'APPROVED', 'REJECTED', 'FLAGGED'].includes(wanted)) {
+      throw new BadRequestException('status must be PENDING, APPROVED, REJECTED, FLAGGED or HELD.');
+    }
+    const rows = await this.prisma.shiftLog.findMany({
       where: {
-        ...(status ? { status: status as never } : {}),
+        ...(wanted ? { status: wanted as never } : {}),
         ...(scope.rmId
           ? { staff: { assignedRmId: scope.rmId } }
           : scope.branchId
             ? { staff: { branchId: scope.branchId } }
             : {}),
       },
-      orderBy: { shiftDate: 'desc' },
-      take: 100,
+      orderBy: [{ shiftDate: 'desc' }, { checkInAt: 'desc' }],
+      take: held ? 400 : 100,
       include: {
-        staff: { select: { staffCode: true, fullName: true, series: true } },
+        staff: { select: { staffCode: true, fullName: true, series: true, mobile: true } },
       },
+    });
+    const m = (r: { metadata: Prisma.JsonValue }) => (r.metadata && typeof r.metadata === 'object' ? r.metadata : {}) as Record<string, unknown>;
+    const list = (held ? rows.filter((r) => heldVisit(r)) : rows).slice(0, 100);
+    const placementIds = [...new Set(list.map((r) => r.placementId).filter((x): x is string => !!x))];
+    const placements = placementIds.length
+      ? await this.prisma.placement.findMany({ where: { id: { in: placementIds } }, select: { id: true, clientId: true } })
+      : [];
+    const clientIds = [...new Set(placements.map((p) => p.clientId))];
+    const clients = clientIds.length
+      ? await this.prisma.financeCustomer.findMany({ where: { id: { in: clientIds } }, select: { id: true, customerName: true } })
+      : [];
+    const clientOf = new Map(placements.map((p) => [p.id, clients.find((c) => c.id === p.clientId)?.customerName ?? null]));
+    const file = (v: unknown) => (typeof v === 'string' ? `/api/v1/care-files/${v}` : null);
+    const n = (v: unknown) => (typeof v === 'number' ? v : null);
+    return list.map((r) => {
+      // The visit the RM has to look at: the latest one away from the house or
+      // without a location, else the latest visit of the day (WP2.2).
+      const visits = visitsOf(r);
+      const v = heldVisit(r) ?? visits[visits.length - 1];
+      return {
+        ...r,
+        client_name: r.placementId ? clientOf.get(r.placementId) ?? null : null,
+        check_in_distance_m: n(v?.in_distance_m),
+        check_out_distance_m: n(v?.out_distance_m),
+        check_in_hold: v?.in_hold ?? null,
+        check_out_hold: v?.out_hold ?? null,
+        selfie_in_url: file(v?.in_selfie_id),
+        selfie_out_url: file(v?.out_selfie_id),
+        worked_hours: r.checkInAt ? workedHoursOf(r) : null,
+        visits: visits.map((x) => ({
+          in: x.in, out: x.out, in_distance_m: n(x.in_distance_m), out_distance_m: n(x.out_distance_m),
+          in_hold: x.in_hold ?? null, out_hold: x.out_hold ?? null,
+          selfie_in_url: file(x.in_selfie_id), selfie_out_url: file(x.out_selfie_id),
+        })),
+        reviewable: r.status === 'PENDING' || r.status === 'FLAGGED',
+      };
     });
   }
 
@@ -722,6 +772,13 @@ export class RmService {
     action: 'APPROVED' | 'REJECTED' | 'FLAGGED',
     notes?: string,
   ) {
+    if (!['APPROVED', 'REJECTED', 'FLAGGED'].includes(action)) {
+      throw new BadRequestException('action must be APPROVED, REJECTED or FLAGGED.');
+    }
+    const note = typeof notes === 'string' ? notes.trim() : '';
+    if (action === 'REJECTED' && note.length < 3) {
+      throw new BadRequestException('Say why the shift is rejected (a short note) — the staff member sees it.');
+    }
     const log = await this.prisma.shiftLog.findUnique({
       where: { id },
       include: { staff: true },
@@ -730,14 +787,20 @@ export class RmService {
     if (user.role === UserRole.RM && log.staff.assignedRmId !== user.id) {
       throw new ForbiddenException('Not assigned to this staff member');
     }
-    const updated = await this.prisma.shiftLog.update({
-      where: { id },
+    // Only a shift waiting for review, and only once: the second of two
+    // clicks (or two RMs) is refused instead of flipping the day back.
+    const claimed = await this.prisma.shiftLog.updateMany({
+      where: { id, status: { in: ['PENDING', 'FLAGGED'] } },
       data: {
         status: action,
         approvedBy: user.id,
-        notes: notes ?? log.notes,
+        notes: note || log.notes,
       },
     });
+    if (!claimed.count) {
+      throw new ConflictException(`This shift was already ${String(log.status).toLowerCase()} — refresh the list.`);
+    }
+    const updated = (await this.prisma.shiftLog.findUnique({ where: { id } }))!;
 
     // Approving a shift log (staff's own check-in/check-out) previously had no
     // effect on invoicing at all — GET/POST /rm/attendance/:staffId/invoice-preview
@@ -755,11 +818,8 @@ export class RmService {
         // Keyed by placement as well as date: the shift log already knows which
         // client it was worked at, and a staff member can now have a second one
         // the same day. See docs/HOURLY_MULTI_CLIENT_PLAN.md §S1.
-        const shiftHours = log.checkInAt && log.checkOutAt
-          ? Math.round(
-              ((log.checkOutAt.getTime() - log.checkInAt.getTime()) / 3_600_000) * 10,
-            ) / 10
-          : null;
+        // The day's visits added up (WP2.2), not first check-in to last check-out.
+        const shiftHours = log.checkInAt && log.checkOutAt ? workedHoursOf(log) : null;
 
         await this.prisma.staffDailyAttendance.upsert({
           where: {
@@ -791,12 +851,33 @@ export class RmService {
           },
         }).catch((e) => this.logger.warn(`Could not sync shift approval to daily attendance: ${e.message}`));
       }
-    } else if (action !== 'APPROVED') {
-      // Rejected/flagged after having previously been approved — remove the
-      // now-stale billable day rather than leaving it counted.
+      // A live-in stay held for review gets its later days now.
+      await this.tracking.markLiveInDays(updated, user.id).catch(() => 0);
+    } else if (action === 'REJECTED' && log.placementId) {
+      // Not worked as recorded: the staff app's day for it is not billable.
+      // An HR or RM entry for the same day is left alone.
       await this.prisma.staffDailyAttendance.deleteMany({
-        where: { staffId: log.staffId, attendanceDate: log.shiftDate, markedBy: user.id },
+        where: { staffId: log.staffId, placementId: log.placementId, attendanceDate: log.shiftDate, source: 'STAFF_APP' },
       }).catch(() => undefined);
+    }
+
+    // The staff member hears the decision (FLAGGED keeps it waiting, so no message).
+    if (action !== 'FLAGGED' && log.staff.userId) {
+      const day = log.shiftDate.toISOString().slice(0, 10);
+      await this.prisma.notification.create({
+        data: {
+          userId: log.staff.userId,
+          title: action === 'APPROVED' ? 'Shift approved' : 'Shift rejected',
+          body: action === 'APPROVED'
+            ? `Your RM approved your shift of ${day}.`
+            : `Your RM rejected your shift of ${day}: ${note}`,
+          template: action === 'APPROVED' ? 'SHIFT_APPROVED' : 'SHIFT_REJECTED',
+          payload: { shift_id: id, date: day, ...(note ? { note } : {}) },
+          channel: 'IN_APP',
+          status: 'SENT',
+          sentAt: new Date(),
+        },
+      }).catch((e) => this.logger.warn(`shift review notice failed: ${e.message}`));
     }
 
     return updated;

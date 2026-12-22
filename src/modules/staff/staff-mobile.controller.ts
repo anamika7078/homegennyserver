@@ -15,6 +15,7 @@ import { EmployeePayslipService } from '../employees/employee-payslip.service';
 import { DocumentsService, MAX_DOCUMENT_BYTES, REJECTED, normalizeStaffDocumentType } from '../documents/documents.service';
 import { isStage25Enabled } from '../../common/config/active-series';
 import { TrackingService } from '../tracking/tracking.service';
+import { visitsOf, workedMsOf } from '../tracking/shift-visits';
 
 const PIPELINE_STAGE_LABELS: Record<string, string> = {
   S1_INTAKE: 'Stage 1 - Intake',
@@ -328,14 +329,18 @@ export class StaffMobileController {
   }
 
   @Post('attendance/check-in')
+  @UseInterceptors(FileInterceptor('selfie', { storage: memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1 } }))
+  @ApiConsumes('multipart/form-data', 'application/json')
   @ApiOperation({
     summary: 'Check in with GPS',
     description:
       'Trial and confirmed placements (a one-time visit only on its day). With several houses send placement_id; ' +
       'without it the house nearest to the GPS point is used. One open shift at a time — check out first. ' +
       'Checking in again at the same house the same day reopens the day. Billable at once (staff_daily_attendance). ' +
-      'The client is notified; the RM too if it is over 300 m from the home. Start sending ' +
-      'POST /staff/attendance/location every location_interval_sec seconds.',
+      'The client is notified. Over 300 m from the home, or with no location, the shift is PENDING: the RM is ' +
+      'alerted and approves or rejects it, and the day is billable only once approved (review / review_message ' +
+      'in the answer). latitude/longitude must be numbers. Multipart `selfie` = the camera selfie (required when ' +
+      'the checkin_selfie switch is on). Start sending POST /staff/attendance/location every location_interval_sec seconds.',
   })
   @ApiBody({
     schema: {
@@ -344,19 +349,22 @@ export class StaffMobileController {
         latitude: { type: 'number', example: 28.5355 },
         longitude: { type: 'number', example: 77.391 },
         placement_id: { type: 'string', format: 'uuid', description: 'Which house — required when it can not be told from the GPS point' },
+        selfie: { type: 'string', format: 'binary', description: 'Camera selfie (JPEG/PNG/WebP, max 5 MB)' },
       },
     },
   })
-  checkIn(@Req() req: any, @Body() body: any) {
-    return this.tracking.checkIn(req.user.id, body ?? {});
+  checkIn(@Req() req: any, @Body() body: any, @UploadedFile() selfie?: Express.Multer.File) {
+    return this.tracking.checkIn(req.user.id, body ?? {}, selfie);
   }
 
   @Post('attendance/check-out')
+  @UseInterceptors(FileInterceptor('selfie', { storage: memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1 } }))
+  @ApiConsumes('multipart/form-data', 'application/json')
   @ApiOperation({
     summary: 'Check out with GPS',
     description:
       'Closes the open shift. An hourly placement gets the hours worked on its attendance day (what it is billed on). ' +
-      'The client is notified. Stop sending the location.',
+      'The client is notified. Far from the home or with no location, the shift goes back to PENDING for the RM. Stop sending the location.',
   })
   @ApiBody({
     schema: {
@@ -365,11 +373,12 @@ export class StaffMobileController {
         latitude: { type: 'number', example: 28.5355 },
         longitude: { type: 'number', example: 77.391 },
         placement_id: { type: 'string', format: 'uuid', description: 'Optional — the open shift is found without it' },
+        selfie: { type: 'string', format: 'binary', description: 'Camera selfie (optional)' },
       },
     },
   })
-  checkOut(@Req() req: any, @Body() body: any) {
-    return this.tracking.checkOut(req.user.id, body ?? {});
+  checkOut(@Req() req: any, @Body() body: any, @UploadedFile() selfie?: Express.Multer.File) {
+    return this.tracking.checkOut(req.user.id, body ?? {}, selfie);
   }
 
   @Post('attendance/location')
@@ -416,6 +425,11 @@ export class StaffMobileController {
           check_in: s.checkInAt?.toISOString() ?? null,
           check_out: s.checkOutAt?.toISOString() ?? null,
           status: s.checkInAt && s.checkOutAt ? 'present' : s.checkInAt ? 'in_progress' : 'absent',
+          /** Every check-in / check-out of the day, and their sum (WP2.2). */
+          visits: visitsOf(s).map((v) => ({ check_in: v.in, check_out: v.out })),
+          worked_minutes: s.checkInAt ? Math.round(workedMsOf(s) / 60_000) : null,
+          /** APPROVED, or PENDING while the RM reviews a far / no-location visit. */
+          review: s.status,
           location: s.checkInLat && s.checkInLng ? `${s.checkInLat},${s.checkInLng}` : null,
           /** PENDING | APPROVED | DEEMED | DISPUTED | APPROVED_PAPER | NOT_REQUIRED; null when no attendance day yet. */
           client_status: d?.clientStatus ?? null,

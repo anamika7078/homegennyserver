@@ -32,6 +32,6 @@ import {
   imports: [RightToRefuseModule, PushModule],
   controllers: [AdminCareSettingsController, AdminCareScoresController, PlacementCareController, CareFilesController, ClientCareController, StaffCareController, RmCareController, DishesController, RmCheckinsController],
   providers: [CareAccessService, CareFilesService, CarePlanService, CookService, InstructionsService, ClientUpdatesService, MenuCatalogService, CheckinsService, CareSettingsService, CareEventsService, ProofService, ReviewService, ScoreService, AuditReportService],
-  exports: [CareAccessService, CookService, CarePlanService, CareSettingsService, CareEventsService, ProofService],
+  exports: [CareAccessService, CareFilesService, CookService, CarePlanService, CareSettingsService, CareEventsService, ProofService],
 })
 export class DailyCareModule {}

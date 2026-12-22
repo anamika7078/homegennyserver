@@ -207,6 +207,24 @@ export class CareFilesService {
     });
   }
 
+  /**
+   * A check-in / check-out selfie (QA_FIX_PLAN WP2.1). The caller has already
+   * found the staff member's own placement, so no second access check. Kept
+   * as a PHOTO with no task, so it never shows among the care proof.
+   */
+  async storeShiftSelfie(userId: string, placementId: string, file: Express.Multer.File, which: 'IN' | 'OUT') {
+    const rule = KINDS.PHOTO;
+    const ext = rule.mimes[file.mimetype];
+    if (!ext) throw new BadRequestException('The selfie must be a JPEG, PNG or WebP photo.');
+    if (file.size > rule.maxBytes) throw new BadRequestException(`The selfie is over ${rule.maxBytes / 1024 / 1024} MB.`);
+    if (file.mimetype === 'image/jpeg' && !looksLikeJpeg(file.buffer)) throw new BadRequestException('The selfie is not a real photo.');
+    const row = await this.store({ id: userId } as AuthUser, 'STAFF', placementId, 'PHOTO', file, ext, {
+      tag: which === 'IN' ? 'CHECKIN_SELFIE' : 'CHECKOUT_SELFIE',
+      capturedAt: new Date(),
+    });
+    return row.id;
+  }
+
   async read(user: AuthUser, id: string) {
     const row = await this.prisma.careFile.findUnique({ where: { id } });
     if (!row) throw new NotFoundException('File not found.');
