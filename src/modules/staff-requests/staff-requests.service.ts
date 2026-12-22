@@ -110,7 +110,7 @@ export class StaffRequestsService {
     if (visitType === 'ONE_TIME') {
       durationMin = num(body.duration_min, 'duration_min') ?? null;
       if (!durationMin || !VISIT_DURATIONS.includes(durationMin)) {
-        throw new BadRequestException(`duration_min is required for a one-time visit — one of ${VISIT_DURATIONS.join(', ')}.`);
+        throw new BadRequestException(`Please choose how long the visit should be: ${VISIT_DURATIONS.map((m) => (m % 60 ? `${m} minutes` : `${m / 60} hour${m === 60 ? '' : 's'}`)).join(', ')}.`);
       }
       // A visit is billed by the hour, for its own length.
       placementType = 'TEMPORARY';
@@ -119,17 +119,17 @@ export class StaffRequestsService {
 
     // Every request is scheduled: the date and time are part of the booking.
     const startDate = dateOnly(body.start_date, 'start_date');
-    if (!startDate) throw new BadRequestException('start_date is required — when should the staff come?');
+    if (!startDate) throw new BadRequestException('Please choose the date the staff should come.');
     if (startDate.toISOString().slice(0, 10) < todayIst()) {
-      throw new BadRequestException('start_date cannot be in the past.');
+      throw new BadRequestException('The start date cannot be in the past.');
     }
     const startTime = str(body.start_time);
-    if (!startTime) throw new BadRequestException('start_time is required (HH:MM).');
+    if (!startTime) throw new BadRequestException('Please choose the time the staff should come.');
     {
-      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(startTime)) throw new BadRequestException('start_time must be HH:MM (24-hour).');
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(startTime)) throw new BadRequestException('Please choose a valid time, for example 09:30.');
       const nowIst = new Date(Date.now() + 330 * 60_000).toISOString();
       if (startDate.toISOString().slice(0, 10) === todayIst() && startTime < nowIst.slice(11, 16)) {
-        throw new BadRequestException('start_time has already passed today.');
+        throw new BadRequestException('That time has already passed today. Please choose a later time.');
       }
     }
 
@@ -140,7 +140,7 @@ export class StaffRequestsService {
     // will work instead of it being assumed from the account. Budget is no longer
     // asked for (budget_min/max are ignored if sent).
     const address = str(body.address);
-    if (!address || address.length < 5) throw new BadRequestException('address is required — where will the staff work?');
+    if (!address || address.length < 5) throw new BadRequestException('Please enter the address where the staff will work.');
     const lat = num(body.lat, 'lat');
     const lng = num(body.lng, 'lng');
     if ((lat === undefined) !== (lng === undefined)) throw new BadRequestException('Send lat and lng together.');
@@ -150,7 +150,7 @@ export class StaffRequestsService {
 
     const headcount = num(body.headcount, 'headcount') ?? 1;
     if (!Number.isInteger(headcount) || headcount < 1 || headcount > 20) {
-      throw new BadRequestException('headcount must be a whole number from 1 to 20.');
+      throw new BadRequestException('The number of staff must be between 1 and 20.');
     }
 
     return {

@@ -116,7 +116,12 @@ export class CarePlanService {
 
   // ── Plan ──────────────────────────────────────────────────────────────────
 
-  private async parsePlan(target: { series: StaffSeries; placementId: string | null }, body: Record<string, unknown>, previous: CarePlan | null) {
+  private async parsePlan(
+    target: { series: StaffSeries; placementId: string | null },
+    body: Record<string, unknown>,
+    previous: CarePlan | null,
+    opts: { allowEmpty?: boolean } = {},
+  ) {
     const prevIds = new Set<string>([
       ...((previous?.medications as Med[]) ?? []).map((m) => m.id),
       ...((previous?.vitals as Vital[]) ?? []).map((v) => v.id),
@@ -253,10 +258,14 @@ export class CarePlanService {
       })();
     }
 
-    if (!medications.length && !vitals.length && !activities.length && !s(body.diet_notes) && !s(body.dos) && !s(body.donts)) {
+    const empty = !medications.length && !vitals.length && !activities.length && !s(body.diet_notes) && !s(body.dos) && !s(body.donts);
+    // A booking may carry patient details only (QA D15: care needs are optional);
+    // the family fills the plan in later. A care plan saved on its own still needs content.
+    if (empty && !opts.allowEmpty) {
       throw new BadRequestException('A care plan needs at least one medicine, vital, activity, or a note.');
     }
     return {
+      empty,
       patient,
       medications,
       vitals,
@@ -374,7 +383,7 @@ export class CarePlanService {
    * the same rules as the care plan (UC: no medicines or vitals).
    */
   async validateCareNeeds(series: StaffSeries, body: Record<string, unknown>) {
-    return this.parsePlan({ series, placementId: null }, body, null);
+    return this.parsePlan({ series, placementId: null }, body, null, { allowEmpty: true });
   }
 
   /**
@@ -386,7 +395,9 @@ export class CarePlanService {
     if (!CARE_SERIES.includes(ctx.staff.series)) return null;
     const existing = await this.prisma.carePlan.findFirst({ where: { placementId }, select: { id: true } });
     if (existing) return null;
-    const parsed = await this.parsePlan({ series: ctx.staff.series, placementId }, careNeeds, null);
+    const parsed = await this.parsePlan({ series: ctx.staff.series, placementId }, careNeeds, null, { allowEmpty: true });
+    // Patient details only: nothing for the staff to do yet, so no plan; the details stay on the booking.
+    if (parsed.empty) return null;
     const changes = [{ type: 'CREATED', text: 'Care plan from your booking' }];
     // The care needs are the client's own words from the booking.
     return this.writeVersion(ctx, parsed, changes, actorId, 'CLIENT');
