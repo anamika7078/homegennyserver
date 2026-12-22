@@ -18,15 +18,18 @@ export class PublicLegalController {
 
   @Get()
   @Public()
-  @ApiOperation({ summary: 'Current versions: { documents: [{ type TERMS|PRIVACY, version, title, updated_at }] }' })
+  @ApiOperation({ summary: 'Current versions: { documents: [{ type CLIENT_TERMS|STAFF_TERMS|PRIVACY, version, title, updated_at }] }' })
   list() {
     return this.legal.list();
   }
 
   @Get(':type')
   @Public()
-  @ApiOperation({ summary: 'The current text: type = terms | privacy → { type, version, title, updated_at, body_md, body_html }' })
-  get(@Param('type') type: string) {
+  @ApiOperation({
+    summary: 'The current text: client-terms | staff-terms | privacy (or terms?role=client|staff) → { type, version, title, updated_at, body_md, body_html }',
+  })
+  get(@Param('type') type: string, @Query('role') role?: string) {
+    if (type.toLowerCase() === 'terms') return this.legal.current(String(role ?? '').toLowerCase() === 'staff' ? 'STAFF_TERMS' : 'CLIENT_TERMS');
     return this.legal.current(type);
   }
 }
@@ -47,7 +50,7 @@ export class MyConsentsController {
 
   @Post()
   @ApiOperation({
-    summary: 'I agree and continue: { accept: [{ type: "TERMS", version }, { type: "PRIVACY", version }] }',
+    summary: 'I agree and continue: { accept: [{ type: "CLIENT_TERMS" | "STAFF_TERMS", version }, { type: "PRIVACY", version }] } — the types in consent_required',
     description: 'Only the current version is accepted (400 OLD_VERSION otherwise). Returns { consent_required } — empty when done.',
   })
   @ApiBody({ schema: { type: 'object', properties: { accept: { type: 'array', items: { type: 'object', properties: { type: { type: 'string' }, version: { type: 'integer' } } } } } } })
@@ -79,7 +82,7 @@ export class AdminLegalController {
 
   @Get('consents')
   @Roles(UserRole.ADMIN, UserRole.HR)
-  @ApiOperation({ summary: 'Consent log: ?type=TERMS|PRIVACY&search=<name or phone>&limit=100' })
+  @ApiOperation({ summary: 'Consent log: ?type=CLIENT_TERMS|STAFF_TERMS|PRIVACY&search=<name or phone>&limit=100' })
   consents(@Query() q: { type?: string; search?: string; limit?: string }) {
     return this.legal.consents(q);
   }

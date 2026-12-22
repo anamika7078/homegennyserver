@@ -88,7 +88,10 @@ async function main() {
     // ══ Terms & Privacy ═══════════════════════════════════════════════════
     console.log('\nTerms & Privacy');
     const terms = await req('GET', '/legal/terms');
-    check('GET /legal/terms is public, with text and html', terms.status === 200 && terms.body.type === 'TERMS' && /<h2>/.test(terms.body.body_html), terms.status);
+    check('GET /legal/terms is public: the client Terms, with text and html', terms.status === 200 && terms.body.type === 'CLIENT_TERMS' && /<h2>/.test(terms.body.body_html), terms.body?.type);
+    const staffTerms = await req('GET', '/legal/staff-terms');
+    check('GET /legal/staff-terms: the staff Terms (also /legal/terms?role=staff)', staffTerms.body?.type === 'STAFF_TERMS' && (await req('GET', '/legal/terms?role=staff')).body?.type === 'STAFF_TERMS');
+    check('the two Terms are different texts', staffTerms.body?.body_md !== terms.body?.body_md);
     const privacy = await req('GET', '/legal/privacy');
     check('GET /legal/privacy is public', privacy.status === 200 && privacy.body.type === 'PRIVACY');
     check('unknown document → 400', (await req('GET', '/legal/cookies')).status === 400);
@@ -103,7 +106,17 @@ async function main() {
     const v = await req('POST', '/auth/otp/verify', { body: { phone: clientPhone, otp: OTP, role: 'CLIENT', full_name: `${tag} Home` } });
     const clientToken = v.body?.access_token;
     const cr = v.body?.consent_required ?? [];
-    check('sign-up answer lists Terms and Privacy to agree to', cr.length === 2 && cr.some((x) => x.type === 'TERMS' && x.version === TV), cr);
+    check('client sign-up answer lists the client Terms and Privacy', cr.length === 2 && cr.some((x) => x.type === 'CLIENT_TERMS' && x.version === TV) && !cr.some((x) => x.type === 'STAFF_TERMS'), cr);
+    const staffPhone = '7' + String(Date.now()).slice(-8) + '4';
+    made.phones.push(staffPhone);
+    await req('POST', '/auth/otp/send', { body: { phone: staffPhone } });
+    const sv = await req('POST', '/auth/otp/verify', { body: { phone: staffPhone, otp: OTP, role: 'STAFF', full_name: `${tag} Staffer` } });
+    const scr = sv.body?.consent_required ?? [];
+    check('staff sign-up answer lists the staff Terms and Privacy', scr.length === 2 && scr.some((x) => x.type === 'STAFF_TERMS') && !scr.some((x) => x.type === 'CLIENT_TERMS'), scr);
+    const wrong = await req('POST', '/me/consents', { token: sv.body?.access_token, body: { accept: [{ type: 'CLIENT_TERMS', version: TV }] } });
+    check('staff cannot accept the client Terms → 400', wrong.status === 400, wrong.status);
+    const sok = await req('POST', '/me/consents', { token: sv.body?.access_token, body: { accept: scr } });
+    check('staff agrees to their own → done', sok.status === 201 && sok.body.consent_required.length === 0, sok.body);
     const { rows: [cust] } = await db.query(
       `SELECT c.id, c.user_id FROM finance_customers c JOIN users u ON u.id = c.user_id WHERE u.phone = $1`, [clientPhone]);
     made.customers.push(cust.id);
@@ -126,11 +139,11 @@ async function main() {
     const blocked = await req('POST', '/client/staff-requests', { token: clientToken, body: reqBody({ terms_version: TV }) });
     check('gate ON, not agreed: write refused 403 CONSENT_REQUIRED', blocked.status === 403 && /CONSENT_REQUIRED/.test(blob(blocked)), { s: blocked.status, b: blob(blocked) });
     check('reads still work while consent is pending', (await req('GET', '/client/staff-requests', { token: clientToken })).status === 200);
-    const old = await req('POST', '/me/consents', { token: clientToken, body: { accept: [{ type: 'TERMS', version: TV - 1 }] } });
+    const old = await req('POST', '/me/consents', { token: clientToken, body: { accept: [{ type: 'CLIENT_TERMS', version: TV - 1 }] } });
     check('accepting an old version → 400 OLD_VERSION', old.status === 400 && /OLD_VERSION/.test(blob(old)), blob(old));
-    const ok = await req('POST', '/me/consents', { token: clientToken, body: { accept: [{ type: 'TERMS', version: TV }, { type: 'PRIVACY', version: PV }] } });
+    const ok = await req('POST', '/me/consents', { token: clientToken, body: { accept: [{ type: 'CLIENT_TERMS', version: TV }, { type: 'PRIVACY', version: PV }] } });
     check('I agree and continue → consent_required empty', ok.status === 201 && ok.body.consent_required.length === 0, ok.body);
-    const again = await req('POST', '/me/consents', { token: clientToken, body: { accept: [{ type: 'TERMS', version: TV }] } });
+    const again = await req('POST', '/me/consents', { token: clientToken, body: { accept: [{ type: 'CLIENT_TERMS', version: TV }] } });
     const { rows: [{ n: nSign }] } = await db.query(`SELECT count(*)::int AS n FROM user_consents WHERE user_id = $1 AND context = 'SIGNUP'`, [cust.user_id]);
     check('agreeing twice adds nothing (2 SIGNUP rows)', again.status === 201 && nSign === 2, nSign);
 
@@ -142,23 +155,23 @@ async function main() {
     check('the request consent is recorded with the request id', rc.length === 1 && rc[0].staff_request_id === ticked.body?.id, rc);
 
     // A new Terms version asks everyone again.
-    const pub = await req('POST', '/admin/legal/documents', { token: adminToken, body: { type: 'TERMS', body_md: `## Test version ${tag}\n\nThis is a test version of the terms, long enough to publish.` } });
-    check('Admin publishes Terms v' + (TV + 1), pub.status === 201 && pub.body.version === TV + 1, pub.body);
+    const pub = await req('POST', '/admin/legal/documents', { token: adminToken, body: { type: 'CLIENT_TERMS', body_md: `## Test version ${tag}\n\nThis is a test version of the terms, long enough to publish.` } });
+    check('Admin publishes client Terms v' + (TV + 1), pub.status === 201 && pub.body.version === TV + 1, pub.body);
     made.docs.push(TV + 1);
     const ob2 = await req('GET', '/me/onboarding', { token: clientToken });
-    check('after a new version, consent_required asks for it', ob2.body?.consent_required?.some((x) => x.type === 'TERMS' && x.version === TV + 1), ob2.body?.consent_required);
+    check('after a new version, consent_required asks for it', ob2.body?.consent_required?.some((x) => x.type === 'CLIENT_TERMS' && x.version === TV + 1), ob2.body?.consent_required);
     const blocked2 = await req('POST', '/client/staff-requests', { token: clientToken, body: reqBody({ terms_version: TV + 1 }) });
     check('…and writes are refused until they agree', blocked2.status === 403, blocked2.status);
-    const re = await req('POST', '/me/consents', { token: clientToken, body: { accept: [{ type: 'TERMS', version: TV + 1 }] } });
-    const { rows: [rec] } = await db.query(`SELECT context FROM user_consents WHERE user_id = $1 AND version = $2 AND doc_type = 'TERMS'`, [cust.user_id, TV + 1]);
+    const re = await req('POST', '/me/consents', { token: clientToken, body: { accept: [{ type: 'CLIENT_TERMS', version: TV + 1 }] } });
+    const { rows: [rec] } = await db.query(`SELECT context FROM user_consents WHERE user_id = $1 AND version = $2 AND doc_type = 'CLIENT_TERMS'`, [cust.user_id, TV + 1]);
     check('agreeing again is recorded as RECONSENT', re.status === 201 && rec?.context === 'RECONSENT', rec);
     const staleTick = await req('POST', '/client/staff-requests', { token: clientToken, body: reqBody({ terms_version: TV }) });
     check('a request ticking the old version → 400 with current_version', staleTick.status === 400 && /current_version/.test(blob(staleTick)), blob(staleTick));
     const log = await req('GET', `/admin/legal/consents?search=${clientPhone}`, { token: adminToken });
     check('Admin consent log shows the client', log.status === 200 && log.body.items.length >= 4 && log.body.items[0].user.phone === clientPhone, log.body?.items?.length);
     const docs = await req('GET', '/admin/legal/documents', { token: adminToken });
-    check('Admin document list marks the current version', docs.body?.documents?.some((d) => d.type === 'TERMS' && d.version === TV + 1 && d.is_current));
-    check('a client cannot publish', (await req('POST', '/admin/legal/documents', { token: clientToken, body: { type: 'TERMS', body_md: 'x'.repeat(60) } })).status === 403);
+    check('Admin document list marks the current version', docs.body?.documents?.some((d) => d.type === 'CLIENT_TERMS' && d.version === TV + 1 && d.is_current));
+    check('a client cannot publish', (await req('POST', '/admin/legal/documents', { token: clientToken, body: { type: 'CLIENT_TERMS', body_md: 'x'.repeat(60) } })).status === 403);
     await req('PUT', '/admin/legal/settings', { token: adminToken, body: { consent_gate_enabled: false } });
 
     // ══ Attendance cards ══════════════════════════════════════════════════
@@ -295,7 +308,7 @@ async function main() {
     // ── Clean up ───────────────────────────────────────────────────────────
     const q = (s, p) => db.query(s, p).catch((e) => console.log(`  cleanup: ${e.message.slice(0, 120)}`));
     for (const s of settingsBefore) await q(`UPDATE system_settings SET value = $2 WHERE key = $1`, [s.key, JSON.stringify(s.value)]);
-    if (made.docs.length) await q(`DELETE FROM legal_documents WHERE doc_type = 'TERMS' AND version = ANY($1::int[])`, [made.docs]);
+    if (made.docs.length) await q(`DELETE FROM legal_documents WHERE doc_type = 'CLIENT_TERMS' AND version = ANY($1::int[])`, [made.docs]);
     const pids = made.placements;
     await q(`DELETE FROM attendance_period_approvals WHERE placement_id = ANY($1)`, [pids]);
     const { rows: invs } = await db.query(`SELECT id FROM client_invoices WHERE client_id = ANY($1)`, [made.customers]).catch(() => ({ rows: [] }));
@@ -317,6 +330,9 @@ async function main() {
     await q(`DELETE FROM finance_customer_branches WHERE customer_id = ANY($1)`, [made.customers]);
     await q(`DELETE FROM finance_customers WHERE id = ANY($1)`, [made.customers]);
     for (const t of ['user_sessions', 'login_audits']) await q(`DELETE FROM ${t} WHERE user_id IN (SELECT id FROM users WHERE phone = ANY($1))`, [made.phones]);
+    // The staff sign-up's own applicant row.
+    await q(`DELETE FROM pipeline_events WHERE staff_id IN (SELECT id FROM staff_applicants WHERE user_id IN (SELECT id FROM users WHERE phone = ANY($1)))`, [made.phones]);
+    await q(`DELETE FROM staff_applicants WHERE user_id IN (SELECT id FROM users WHERE phone = ANY($1))`, [made.phones]);
     await q(`DELETE FROM users WHERE phone = ANY($1)`, [made.phones]);
     await db.end();
     console.log(`\n${pass} passed, ${fail} failed`);

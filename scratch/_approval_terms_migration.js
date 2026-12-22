@@ -1,7 +1,7 @@
 /**
  * Terms consent + weekly/monthly attendance approval (2026-12-22).
  *
- *   legal_documents               Terms / Privacy, versioned (seeds version 1 of each)
+ *   legal_documents               Client Terms / Staff Terms / Privacy, versioned (seeds version 1 of each)
  *   user_consents                 one row per "I agree and continue"
  *   attendance_period_approvals   the client's approval of a staff member's week / month
  *   system_settings               legal.consent_gate_enabled = false (on when the app ships the screen)
@@ -75,11 +75,24 @@ const STEPS = [
             ON attendance_period_approvals (client_id, period_type, period_from)`,
   },
   {
-    label: 'seed Terms v1',
+    label: 'seed Client Terms v1',
     sql: `INSERT INTO legal_documents (doc_type, version, title, body_md)
-          SELECT 'TERMS', 1, 'Terms & Conditions', $1
-           WHERE NOT EXISTS (SELECT 1 FROM legal_documents WHERE doc_type = 'TERMS')`,
-    params: [read('terms_v1.md')],
+          SELECT 'CLIENT_TERMS', 1, 'Terms & Conditions for Clients', $1
+           WHERE NOT EXISTS (SELECT 1 FROM legal_documents WHERE doc_type = 'CLIENT_TERMS')`,
+    params: [read('client_terms_v1.md')],
+  },
+  {
+    label: 'seed Staff Terms v1',
+    sql: `INSERT INTO legal_documents (doc_type, version, title, body_md)
+          SELECT 'STAFF_TERMS', 1, 'Terms & Conditions for Staff', $1
+           WHERE NOT EXISTS (SELECT 1 FROM legal_documents WHERE doc_type = 'STAFF_TERMS')`,
+    params: [read('staff_terms_v1.md')],
+  },
+  {
+    // The first build had one Terms for everyone (2026-12-22); it is replaced by the two above.
+    label: 'retire the shared Terms (kept only if someone agreed to it)',
+    sql: `DELETE FROM legal_documents d WHERE d.doc_type = 'TERMS'
+            AND NOT EXISTS (SELECT 1 FROM user_consents c WHERE c.doc_type = 'TERMS')`,
   },
   {
     label: 'seed Privacy v1',

@@ -2,8 +2,19 @@ import { BadRequestException, Injectable, Logger, NotFoundException } from '@nes
 import { PrismaService } from '../../prisma/prisma.service';
 import { readSwitch, SWITCHES } from '../../common/ops-switch';
 
-export const DOC_TYPES = ['TERMS', 'PRIVACY'] as const;
+/** Separate Terms for clients and for staff; one Privacy Policy for both. */
+export const DOC_TYPES = ['CLIENT_TERMS', 'STAFF_TERMS', 'PRIVACY'] as const;
 export type DocType = (typeof DOC_TYPES)[number];
+const TITLES: Record<DocType, string> = {
+  CLIENT_TERMS: 'Terms & Conditions for Clients',
+  STAFF_TERMS: 'Terms & Conditions for Staff',
+  PRIVACY: 'Privacy Policy',
+};
+/** The documents each app role agrees to. */
+export const DOCS_FOR_ROLE: Record<string, DocType[]> = {
+  CLIENT: ['CLIENT_TERMS', 'PRIVACY'],
+  STAFF: ['STAFF_TERMS', 'PRIVACY'],
+};
 type Actor = { id: string; role: string };
 type Meta = { ip?: string; userAgent?: string };
 
@@ -45,8 +56,9 @@ export class LegalService {
 
   constructor(private readonly prisma: PrismaService) {}
 
-  private type(t: string): DocType {
-    const u = String(t ?? '').toUpperCase() as DocType;
+  /** CLIENT_TERMS | STAFF_TERMS | PRIVACY, also as client-terms / staff-terms / privacy (URL form). */
+  type(t: string): DocType {
+    const u = String(t ?? '').toUpperCase().replace(/-/g, '_') as DocType;
     if (!DOC_TYPES.includes(u)) throw new BadRequestException(`type must be one of ${DOC_TYPES.join(', ')}.`);
     return u;
   }
@@ -85,9 +97,10 @@ export class LegalService {
 
   /** What this app user still has to agree to. Office roles never. */
   async requiredFor(userId: string, role: string): Promise<{ type: DocType; version: number }[]> {
-    if (role !== 'CLIENT' && role !== 'STAFF') return [];
+    const types = DOCS_FOR_ROLE[role];
+    if (!types) return [];
     const need: { type: DocType; version: number }[] = [];
-    for (const t of DOC_TYPES) {
+    for (const t of types) {
       const d = await this.currentOf(t);
       if (!d) continue;
       const has = await this.prisma.userConsent.findFirst({ where: { userId, docType: t, version: d.version }, select: { id: true } });
@@ -122,6 +135,9 @@ export class LegalService {
     if (!items.length) throw new BadRequestException('Send accept: [{ type: "TERMS", version }, { type: "PRIVACY", version }].');
     for (const it of items) {
       const type = this.type(String(it?.type));
+      if (!(DOCS_FOR_ROLE[user.role] ?? []).includes(type)) {
+        throw new BadRequestException(`${TITLES[type]} is not for a ${user.role.toLowerCase()} account.`);
+      }
       const d = await this.currentOf(type);
       if (!d) throw new BadRequestException(`${type} is not published.`);
       if (Number(it?.version) !== d.version) {
@@ -150,7 +166,7 @@ export class LegalService {
    * Returns the version to record, or null.
    */
   async checkRequestTerms(sent: unknown): Promise<number | null> {
-    const d = await this.currentOf('TERMS');
+    const d = await this.currentOf('CLIENT_TERMS');
     const gate = await this.gateEnabled();
     if (!d) return null;
     const v = sent === undefined || sent === null || sent === '' ? null : Number(sent);
@@ -170,7 +186,7 @@ export class LegalService {
     await this.prisma.userConsent
       .create({
         data: {
-          userId, docType: 'TERMS', version, context: 'STAFF_REQUEST', staffRequestId,
+          userId, docType: 'CLIENT_TERMS', version, context: 'STAFF_REQUEST', staffRequestId,
           ip: meta.ip?.slice(0, 64) ?? null, userAgent: meta.userAgent?.slice(0, 300) ?? null,
         },
       })
@@ -180,7 +196,10 @@ export class LegalService {
   // ── Admin ──────────────────────────────────────────────────────────────
 
   async adminDocuments() {
-    const rows = await this.prisma.legalDocument.findMany({ orderBy: [{ docType: 'asc' }, { version: 'desc' }] });
+    const rows = await this.prisma.legalDocument.findMany({
+      where: { docType: { in: [...DOC_TYPES] } },
+      orderBy: [{ docType: 'asc' }, { version: 'desc' }],
+    });
     const users = await this.prisma.user.findMany({
       where: { id: { in: rows.map((r) => r.publishedBy).filter((x): x is string => !!x) } },
       select: { id: true, fullName: true },
@@ -205,7 +224,7 @@ export class LegalService {
     const text = String(body?.body_md ?? '').trim();
     if (text.length < 50) throw new BadRequestException('The text is too short (at least 50 characters).');
     const cur = await this.currentOf(type);
-    const title = String(body?.title ?? '').trim() || cur?.title || (type === 'TERMS' ? 'Terms & Conditions' : 'Privacy Policy');
+    const title = String(body?.title ?? '').trim() || cur?.title || TITLES[type];
     const d = await this.prisma.legalDocument.create({
       data: { docType: type, version: (cur?.version ?? 0) + 1, title, bodyMd: text, publishedBy: actor.id },
     });
