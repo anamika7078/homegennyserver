@@ -223,6 +223,26 @@ export class TrainingQuizService {
     return rows[0]?.cnt ?? 0;
   }
 
+  /**
+   * WP3.13: failed quizzes still waiting on the trainer for a new date — the
+   * staff member's latest attempt is a graded fail and nothing is scheduled.
+   */
+  async countAwaitingReschedule(user: ScopeUser): Promise<number> {
+    const where = this.scopeClauses(user);
+    const rows = await this.prisma.$queryRawUnsafe<any[]>(
+      `SELECT COUNT(*)::int AS cnt FROM (
+         SELECT DISTINCT ON (a.quiz_id, a.staff_id) a.status, a.passed
+           FROM quiz_attempts a
+           JOIN training_quizzes q ON q.id = a.quiz_id
+           JOIN training_batches b ON b.id = q.batch_id
+          ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+          ORDER BY a.quiz_id, a.staff_id, a.created_at DESC
+       ) latest
+       WHERE latest.status = 'GRADED' AND latest.passed = false`,
+    );
+    return rows[0]?.cnt ?? 0;
+  }
+
   /** One attempt in full for review — every question, answered or not, with the answer key. */
   async getAttemptDetail(attemptId: string) {
     const attempt = await this.findAttempt(attemptId);
@@ -351,7 +371,7 @@ export class TrainingQuizService {
     const when = availableAt.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' });
     await this.notifyStaff(staffId, {
       title: 'Quiz rescheduled',
-      body: `"${quiz.title}" ab ${when} ko khulegi.${noteVal ? ` Trainer: ${noteVal}` : ''}`,
+      body: `"${quiz.title}" opens again on ${when}.${noteVal ? ` Trainer's note: ${noteVal}` : ''}`,
       template: 'QUIZ_RESCHEDULED',
       payload: { quizId, availableAt: availableAt.toISOString() },
     });
@@ -764,11 +784,45 @@ export class TrainingQuizService {
     await this.notifyStaff(staffId, {
       title: passed ? 'Quiz passed' : 'Quiz result',
       body: passed
-        ? `"${quizTitle}" me aapke ${score}/${max} marks aaye — Pass!`
-        : `"${quizTitle}" me aapke ${score}/${max} marks aaye. Trainer aapki quiz dobara schedule karenge.`,
+        ? `You scored ${score}/${max} in "${quizTitle}". You passed!`
+        : `You scored ${score}/${max} in "${quizTitle}". Your trainer will set a new date for the quiz.`,
       template: passed ? 'QUIZ_PASSED' : 'QUIZ_FAILED',
       payload: { ...ids, score: String(score), max: String(max) },
     });
+    if (!passed) await this.notifyTrainerOfFail(staffId, ids, quizTitle, score, max);
+  }
+
+  /**
+   * WP3.13: a failed quiz waits on the trainer to reschedule it, so the
+   * batch's trainer is told straight away. Never fails the calling action.
+   */
+  private async notifyTrainerOfFail(staffId: string, ids: { quizId: string; attemptId: string }, quizTitle: string, score: number, max: number) {
+    try {
+      const rows = await this.prisma.$queryRawUnsafe<any[]>(
+        `SELECT u.id AS user_id, sa.full_name
+           FROM training_quizzes q
+           JOIN training_batches b ON b.id = q.batch_id
+           JOIN users u ON u.id::text = b.trainer_id::text
+           JOIN staff_applicants sa ON sa.id = $2::uuid
+          WHERE q.id = $1::uuid LIMIT 1`,
+        ids.quizId, staffId,
+      );
+      if (!rows.length) return;
+      await this.prisma.notification.create({
+        data: {
+          userId: rows[0].user_id,
+          channel: NotificationChannel.IN_APP,
+          title: 'Quiz failed: reschedule needed',
+          body: `${rows[0].full_name} scored ${score}/${max} in "${quizTitle}". Set a new date for the quiz.`,
+          template: 'QUIZ_FAILED_TRAINER',
+          payload: { ...ids, staffId, score: String(score), max: String(max) },
+          status: 'SENT',
+          sentAt: new Date(),
+        },
+      });
+    } catch (e: any) {
+      this.logger.warn(`[QUIZ] Could not notify the trainer for staff ${staffId}: ${e?.message}`);
+    }
   }
 
   /** In-app notification to the staff member's login account; never fails the calling action. */

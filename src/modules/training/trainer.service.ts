@@ -137,6 +137,7 @@ export class TrainerService {
       // Quiz-based — these used to read the S2.5 Assessor's `assessments`
       // table, which has nothing to do with training.
       const quizPendingReview = await this.quizzes.countPendingReview(user).catch(() => 0);
+      const quizAwaitingReschedule = await this.quizzes.countAwaitingReschedule(user).catch(() => 0);
 
       const avgScoreRows = await this.prisma.$queryRawUnsafe<{ avg_score: number }[]>(`
         SELECT COALESCE(AVG(a.auto_score * 100.0 / NULLIF(a.max_score, 0)), 0) AS avg_score
@@ -161,6 +162,7 @@ export class TrainerService {
         sessionsToday: Number(sessionsToday[0]?.total ?? 0),
         videoCertsPending: Number(videoCertsRows[0]?.total ?? 0),
         quizPendingReview,
+        quizAwaitingReschedule,
         avgScore: Math.round(Number(avgScoreRows[0]?.avg_score ?? 0)),
         retries: Number(retriesRows[0]?.total ?? 0),
         videoCerts,
@@ -171,6 +173,7 @@ export class TrainerService {
         sessionsToday: 0,
         videoCertsPending: 0,
         quizPendingReview: 0,
+        quizAwaitingReschedule: 0,
         avgScore: 0,
         retries: 0,
         videoCerts: [],

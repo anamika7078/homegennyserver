@@ -8,6 +8,9 @@ import * as crypto from 'crypto';
  *  that the window is closed and a new batch has to be made for them instead. */
 const ENROLLMENT_WINDOW_HOURS = 24;
 
+/** Service types a training batch can be for (short codes, as stored). */
+const BATCH_SERIES = ['UC', 'SC', 'CK', 'DR', 'M3X'];
+
 function seriesAlias(s: string): string {
   return ({ DRIVER: 'DR', SKILLED_CARE: 'SC', UNSKILLED_CARE: 'UC', MAID: 'M3X', COOK: 'CK' } as Record<string, string>)[s] ?? s;
 }
@@ -126,7 +129,12 @@ export class TrainingService {
 
   async createBatch(user: AuthUser, body: Record<string, unknown>) {
     await this.ensureTables();
-    const series = String(body.series ?? 'DR');
+    // WP3.13: the service type is the trainer's choice; it used to default to
+    // "DR", which coded every caretaker batch as a drivers' batch.
+    const series = seriesAlias(String(body.series ?? '').trim().toUpperCase());
+    if (!BATCH_SERIES.includes(series)) {
+      throw new BadRequestException(`series is required: one of ${BATCH_SERIES.join(', ')} (the service type this batch trains for).`);
+    }
     // `AuthUser` (the JWT payload) only ever carries id/role/branchId — it
     // never had a name to fall back to, so this silently produced the literal
     // string "Staff Trainer" for every batch a TRAINER created for themselves
