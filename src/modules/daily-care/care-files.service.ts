@@ -9,6 +9,10 @@ import { CareSettingsService, PROOF_TAGS } from './care-settings.service';
 import { CareEventsService } from './care-events.service';
 import { metersBetween } from './checkins.service';
 import { istHhmm, looksLikeJpeg, looksLikeMp4, mergeFlags, windowOf } from './proof-rules';
+import { AppConfigService } from '../health/app-config.service';
+
+/** Check-in / check-out selfies: for the RM only, never in the family's views (WP2.1). */
+export const SELFIE_TAGS = ['CHECKIN_SELFIE', 'CHECKOUT_SELFIE'];
 
 const KINDS: Record<string, { mimes: Record<string, string>; maxBytes: number; roles: string[] }> = {
   PHOTO: {
@@ -66,6 +70,7 @@ export class CareFilesService {
     private readonly access: CareAccessService,
     private readonly settings: CareSettingsService,
     private readonly events: CareEventsService,
+    private readonly appConfig: AppConfigService,
   ) {}
 
   async upload(user: AuthUser, placementId: string, kind: string, file: Express.Multer.File | undefined, proof: ProofFields = {}) {
@@ -143,6 +148,17 @@ export class CareFilesService {
       }
     }
     if (JSON.stringify(deviceMeta).length > 16_384) throw new BadRequestException('device_meta is too large (16 KB max).');
+
+    // The camera's own time (the photo's EXIF), sent by the app as
+    // device_meta.camera_time. A photo without it may be an old picture,
+    // so it goes to the RM as if it were outside its time (QA R20, WP2.3).
+    // Enforced once the app that sends it is out (switch proof_camera_time).
+    const cameraTime = typeof deviceMeta.camera_time === 'string' ? new Date(deviceMeta.camera_time) : null;
+    const hasCameraTime = !!cameraTime && !Number.isNaN(cameraTime.getTime());
+    if (k === 'PHOTO' && !hasCameraTime && (await this.appConfig.all()).features.proof_camera_time) {
+      flags.push('NO_CAMERA_TIME');
+      if (!flags.includes('OUTSIDE_WINDOW')) flags.push('OUTSIDE_WINDOW');
+    }
 
     const row = await this.store(user, 'STAFF', placementId, k, file, rule.ext, {
       taskId: task.id,
@@ -228,7 +244,15 @@ export class CareFilesService {
   async read(user: AuthUser, id: string) {
     const row = await this.prisma.careFile.findUnique({ where: { id } });
     if (!row) throw new NotFoundException('File not found.');
-    await this.access.resolve(user, row.placementId);
+    const ctx = await this.access.resolve(user, row.placementId);
+    if (ctx.role === 'CLIENT') {
+      // The family never sees a selfie or proof the RM rejected (QA R36, WP2.3).
+      if (row.tag && SELFIE_TAGS.includes(row.tag)) throw new NotFoundException('File not found.');
+      if (row.taskId) {
+        const t = await this.prisma.careTask.findUnique({ where: { id: row.taskId }, select: { reviewStatus: true } });
+        if (t?.reviewStatus === 'REJECTED') throw new NotFoundException('This photo was removed by the RM.');
+      }
+    }
     return { row, stream: await this.storage.read(row.storageKey) };
   }
 

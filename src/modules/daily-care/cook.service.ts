@@ -850,6 +850,7 @@ export class CookService {
     }
     const date = body.date ? parseDate(body.date) : istNow().date;
     assertLoggableDate(date);
+    await this.access.assertOnDuty(ctx, date);
     const meal = mealOf(body.meal);
     const raw = Array.isArray(body.dishes) ? (body.dishes as Record<string, unknown>[]) : [];
     const dishes: { name: string; spice_level?: number; photo_file_id?: string }[] = [];

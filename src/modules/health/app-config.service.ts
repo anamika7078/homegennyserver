@@ -29,6 +29,8 @@ export const APP_FEATURES = {
   replace_staff: 'Family: replace staff',
   document_reupload: 'Staff: re-upload a rejected document',
   checkin_selfie: 'Staff: a camera selfie is required to check in (server refuses a check-in without one)',
+  care_needs_checkin: 'Staff: care tasks, readings and meal logs only while checked in at the house',
+  proof_camera_time: 'Care proof: a photo without the camera\'s own time goes to the RM for review',
 } as const;
 export type AppFeature = keyof typeof APP_FEATURES;
 

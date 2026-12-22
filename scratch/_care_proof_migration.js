@@ -132,7 +132,7 @@ const STEPS = [
   {
     label: 'care_tasks review status check',
     sql: `ALTER TABLE care_tasks ADD CONSTRAINT care_tasks_review_status_check
-            CHECK (review_status IN ('NONE','PENDING','APPROVED','ESCALATED','EXCEPTION'))`,
+            CHECK (review_status IN ('NONE','PENDING','APPROVED','REJECTED','ESCALATED','EXCEPTION'))`,
   },
   { label: 'idx care_tasks due', sql: `CREATE INDEX IF NOT EXISTS idx_care_tasks_status_window ON care_tasks (status, window_end)` },
   { label: 'idx care_tasks review', sql: `CREATE INDEX IF NOT EXISTS idx_care_tasks_review ON care_tasks (review_status) WHERE review_status = 'PENDING'` },

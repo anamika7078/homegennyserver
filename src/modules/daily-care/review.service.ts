@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuthUser } from '../../common/guards/branch-scope.util';
@@ -18,8 +18,14 @@ import { missingProof, proofTypeOf } from './proof-rules';
  * decision is a care_task_events row.
  */
 
-const STATUSES = ['PENDING', 'APPROVED', 'ESCALATED', 'EXCEPTION'];
-const ACTIONS: Record<string, string> = { APPROVE: 'APPROVED', ESCALATE: 'ESCALATED', EXCEPTION: 'EXCEPTION' };
+function cameraTimeOf(meta: Prisma.JsonValue): string | null {
+  const v = meta && typeof meta === 'object' && !Array.isArray(meta) ? (meta as Record<string, unknown>).camera_time : null;
+  return typeof v === 'string' && !Number.isNaN(Date.parse(v)) ? v : null;
+}
+
+const STATUSES = ['PENDING', 'APPROVED', 'REJECTED', 'ESCALATED', 'EXCEPTION'];
+/** REJECT (WP2.3): the proof is not accepted — counted as missed, hidden from the family, the caretaker told why. */
+const ACTIONS: Record<string, string> = { APPROVE: 'APPROVED', REJECT: 'REJECTED', ESCALATE: 'ESCALATED', EXCEPTION: 'EXCEPTION' };
 
 @Injectable()
 export class ReviewService {
@@ -71,7 +77,7 @@ export class ReviewService {
     const files = ids.length
       ? await this.prisma.careFile.findMany({
           where: { taskId: { in: ids } },
-          select: { id: true, taskId: true, kind: true, tag: true, capturedAt: true, createdAt: true, distanceM: true, lat: true },
+          select: { id: true, taskId: true, kind: true, tag: true, capturedAt: true, createdAt: true, distanceM: true, lat: true, deviceMeta: true },
           orderBy: { createdAt: 'asc' },
         })
       : [];
@@ -100,6 +106,8 @@ export class ReviewService {
         client: { id: r.client_id, name: r.client_name },
         files: mine.map((f) => ({
           id: f.id, kind: f.kind, tag: f.tag, captured_at: f.capturedAt, received_at: f.createdAt, distance_m: f.distanceM,
+          // The camera's own time (EXIF); null = the app could not prove when it was taken.
+          camera_time: cameraTimeOf(f.deviceMeta),
           gps: f.lat !== null,
           gps_mismatch: f.distanceM !== null ? f.distanceM > radius : f.lat === null,
         })),
@@ -127,18 +135,23 @@ export class ReviewService {
     const ctx = await this.access.resolve(user, task.placementId);
     const action = String(body.action ?? '').toUpperCase();
     const next = ACTIONS[action];
-    if (!next) throw new BadRequestException('action must be APPROVE, ESCALATE or EXCEPTION.');
+    if (!next) throw new BadRequestException('action must be APPROVE, REJECT, ESCALATE or EXCEPTION.');
     const note = String(body.note ?? '').trim();
-    if (action !== 'APPROVE' && !note) throw new BadRequestException(`A note is required to ${action === 'ESCALATE' ? 'escalate' : 'mark an exception'}.`);
+    if (action !== 'APPROVE' && note.length < 3) {
+      throw new BadRequestException(`A note is required to ${action === 'ESCALATE' ? 'escalate' : action === 'REJECT' ? 'reject (the caretaker sees it)' : 'mark an exception'}.`);
+    }
     if (!['PENDING', 'ESCALATED'].includes(task.reviewStatus)) {
       throw new BadRequestException(task.reviewStatus === 'NONE' ? 'This task is not waiting for review.' : `Already reviewed (${task.reviewStatus.toLowerCase()}).`);
     }
     if (task.reviewStatus === 'ESCALATED' && action === 'ESCALATE') throw new BadRequestException('Already escalated.');
     if (task.status === 'PENDING') throw new BadRequestException('The task is still open — review it once it is done, skipped or missed.');
-    const updated = await this.prisma.careTask.update({
-      where: { id: task.id },
+    // Guarded: the second of two clicks (or two reviewers) is refused, not applied twice.
+    const claimed = await this.prisma.careTask.updateMany({
+      where: { id: task.id, reviewStatus: task.reviewStatus },
       data: { reviewStatus: next, reviewedBy: user.id, reviewedAt: new Date(), reviewNote: note || null, updatedAt: new Date() },
     });
+    if (!claimed.count) throw new ConflictException('Someone has just reviewed this task — refresh the list.');
+    const updated = (await this.prisma.careTask.findUnique({ where: { id: task.id } }))!;
     await this.events.log({
       taskId: task.id, placementId: task.placementId, event: 'REVIEWED', actorId: user.id, actorRole: user.role,
       payload: { action, note: note || null, previous: task.reviewStatus, flags: task.flags },
@@ -155,12 +168,25 @@ export class ReviewService {
         },
       });
       await this.events.log({ taskId: task.id, placementId: task.placementId, event: 'ESCALATED', actorId: user.id, actorRole: user.role, payload: { note } });
+      // The RM and the BM both hear of it (before, only the BMs did).
       await this.access.notify(
-        await this.access.bmsOf(ctx.placement.branchId),
+        [ctx.placement.rmId, ctx.staff.assignedRmId, ...(await this.access.bmsOf(ctx.placement.branchId))].filter((x) => x !== user.id),
         'Care task escalated',
         `${task.title} at ${ctx.client.customerName} (${ctx.staff.fullName}): ${note}`,
         'CARE_TASK_ESCALATED',
         { placement_id: task.placementId, task_id: task.id },
+      );
+    }
+    // The caretaker hears the decision on their proof.
+    if ((action === 'APPROVE' || action === 'REJECT') && ctx.staff.userId) {
+      await this.access.notify(
+        [ctx.staff.userId],
+        action === 'APPROVE' ? 'Proof approved' : 'Proof rejected',
+        action === 'APPROVE'
+          ? `${task.title} (${dateStr(task.taskDate)} ${task.scheduledTime}): your RM approved the proof.`
+          : `${task.title} (${dateStr(task.taskDate)} ${task.scheduledTime}): your RM rejected the proof — ${note}`,
+        action === 'APPROVE' ? 'CARE_PROOF_APPROVED' : 'CARE_PROOF_REJECTED',
+        { placement_id: task.placementId, task_id: task.id, ...(note ? { note } : {}) },
       );
     }
     return { task_id: updated.id, review_status: updated.reviewStatus, reviewed_at: updated.reviewedAt, note: updated.reviewNote };

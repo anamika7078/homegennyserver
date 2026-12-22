@@ -9,6 +9,7 @@ import { Placement, Prisma, StaffSeries } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuthUser } from '../../common/guards/branch-scope.util';
 import { PushService } from '../push/push.service';
+import { AppConfigService } from '../health/app-config.service';
 
 /**
  * Who may see or change what on a placement, for everything in daily-care:
@@ -96,7 +97,36 @@ export class CareAccessService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly push: PushService,
+    private readonly appConfig: AppConfigService,
   ) {}
+
+  /**
+   * Care tasks, readings and meal logs are recorded only on duty (QA R35,
+   * WP2.4): today's need an open check-in at this house; yesterday's need a
+   * check-in at this house that day. Enforced with the app that hides the
+   * buttons before check-in (switch care_needs_checkin).
+   */
+  async assertOnDuty(ctx: PlacementCtx, date: string) {
+    if (ctx.role !== 'STAFF') return;
+    if (!(await this.appConfig.all()).features.care_needs_checkin) return;
+    const today = istNow().date;
+    const open = await this.prisma.shiftLog.findFirst({
+      where: {
+        staffId: ctx.staff.id, placementId: ctx.placement.id, checkInAt: { not: null }, checkOutAt: null,
+        shiftDate: { gte: dbDate(addDays(today, -31)) },
+      },
+      select: { id: true },
+    });
+    if (date === today) {
+      if (!open) throw new BadRequestException('Check in at the house first: care tasks, readings and meals are recorded only while you are on duty.');
+      return;
+    }
+    const that = await this.prisma.shiftLog.findFirst({
+      where: { staffId: ctx.staff.id, placementId: ctx.placement.id, shiftDate: dbDate(date), checkInAt: { not: null } },
+      select: { id: true },
+    });
+    if (!that && !open) throw new BadRequestException(`You did not check in at this house on ${date}, so nothing can be recorded for that day.`);
+  }
 
   private async load(placementId: string) {
     const placement = await this.prisma.placement.findUnique({ where: { id: placementId } });

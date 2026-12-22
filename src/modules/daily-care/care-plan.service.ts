@@ -88,6 +88,39 @@ const VITAL_DEFS: Record<string, VitalDef> = {
 };
 const BP_DEFAULT = { systolic_min: 90, systolic_max: 140, diastolic_min: 60, diastolic_max: 90 };
 
+/**
+ * Readings a person can actually have (QA R40, R55, WP2.4). Outside these a
+ * reading is refused as a typing mistake, so it never sets off an alarm;
+ * inside them but outside the plan's range it is saved and alerts as before.
+ * Temperature is in °F, as the plan stores it (86–113 °F = 30–45 °C).
+ */
+export const VITAL_HARD_LIMITS: Record<string, { min: number; max: number; unit: string }> = {
+  SUGAR_FASTING: { min: 20, max: 600, unit: 'mg/dL' },
+  SUGAR_PP: { min: 20, max: 600, unit: 'mg/dL' },
+  SUGAR_RANDOM: { min: 20, max: 600, unit: 'mg/dL' },
+  TEMP: { min: 86, max: 113, unit: '°F' },
+  SPO2: { min: 50, max: 100, unit: '%' },
+  PULSE: { min: 20, max: 250, unit: 'bpm' },
+  WEIGHT: { min: 2, max: 250, unit: 'kg' },
+};
+export const BP_HARD_LIMITS = { systolic: { min: 50, max: 260 }, diastolic: { min: 30, max: 160 } };
+
+/** Refuses a reading no person can have, with the limits in the message. */
+function assertPossible(type: string, n: number, label: string) {
+  const lim = VITAL_HARD_LIMITS[type];
+  if (lim && (n < lim.min || n > lim.max)) {
+    const hint = type === 'TEMP' ? ' (30–45 °C). Enter the temperature in °F' : '';
+    throw new BadRequestException(`${label} must be between ${lim.min} and ${lim.max} ${lim.unit}${hint}. Check the reading and enter it again.`);
+  }
+}
+function assertPossibleBp(sys: number, dia: number) {
+  const { systolic: S, diastolic: D } = BP_HARD_LIMITS;
+  if (!Number.isFinite(sys) || !Number.isFinite(dia) || sys < S.min || sys > S.max || dia < D.min || dia > D.max) {
+    throw new BadRequestException(`Blood pressure must be ${S.min}–${S.max} (upper) over ${D.min}–${D.max} (lower) mmHg. Check the reading and enter it again.`);
+  }
+  if (dia >= sys) throw new BadRequestException('The lower blood pressure number must be smaller than the upper one.');
+}
+
 type Med = { id: string; name: string; dose: string; unit?: string; route: string; times: string[]; food_relation: string; frequency?: 'ALTERNATE' | 'WEEKLY'; days_of_week?: number[]; start_date?: string; end_date?: string; instructions?: string; prescription_file_id?: string };
 type Vital = { id: string; type: string; times: string[]; min?: number; max?: number; systolic_min?: number; systolic_max?: number; diastolic_min?: number; diastolic_max?: number };
 type Activity = { id: string; type: string; title: string; times: string[]; duration_min?: number; notes?: string };
@@ -157,7 +190,9 @@ export class CarePlanService {
       if (!FOOD.includes(food)) throw new BadRequestException(`${f}.food_relation must be one of ${FOOD.join(', ')}.`);
       const start = m.start_date ? parseDate(m.start_date, `${f}.start_date`) : undefined;
       const end = m.end_date ? parseDate(m.end_date, `${f}.end_date`) : undefined;
-      if (start && end && end < start) throw new BadRequestException(`${f}: end_date is before start_date.`);
+      if (start && end && end < start) {
+        throw new BadRequestException(`${name || 'A medicine'}: the last day (${end}) is before the first day (${start}). Fix the dates and save again.`);
+      }
       const frequency = (s(m.frequency) || 'DAILY').toUpperCase();
       if (!FREQUENCIES.includes(frequency)) throw new BadRequestException(`${f}.frequency must be one of ${FREQUENCIES.join(', ')}.`);
       let days: number[] = [];
@@ -208,11 +243,20 @@ export class CarePlanService {
           diastolic_max: optNum(v.diastolic_max, `${f}.diastolic_max`) ?? BP_DEFAULT.diastolic_max,
         };
         if (r.systolic_min >= r.systolic_max || r.diastolic_min >= r.diastolic_max) throw new BadRequestException(`${f}: each min must be below its max.`);
+        const { systolic: S, diastolic: D } = BP_HARD_LIMITS;
+        if (r.systolic_min < S.min || r.systolic_max > S.max || r.diastolic_min < D.min || r.diastolic_max > D.max) {
+          throw new BadRequestException(`Blood pressure safe range must stay within ${S.min}–${S.max} over ${D.min}–${D.max} mmHg.`);
+        }
         vitals.push({ id: idFor(v.id), type, times, ...r });
       } else {
         const min = optNum(v.min, `${f}.min`) ?? def.min;
         const max = optNum(v.max, `${f}.max`) ?? def.max;
         if (min !== undefined && max !== undefined && min >= max) throw new BadRequestException(`${f}: min must be below max.`);
+        // The plan's safe range must itself be a possible reading (R55).
+        const lim = VITAL_HARD_LIMITS[type];
+        if (lim && ((min !== undefined && (min < lim.min || min > lim.max)) || (max !== undefined && (max < lim.min || max > lim.max)))) {
+          throw new BadRequestException(`${def.label} safe range must stay within ${lim.min}–${lim.max} ${lim.unit}.`);
+        }
         vitals.push({ id: idFor(v.id), type, times, ...(min !== undefined ? { min } : {}), ...(max !== undefined ? { max } : {}) });
       }
     }
@@ -340,7 +384,12 @@ export class CarePlanService {
         id: v.id, version: v.version, status: v.status, created_at: v.createdAt, changes: v.changes,
         created_by_role: v.createdByRole, created_by_name: v.createdBy ? editors.get(v.createdBy) ?? null : null,
       })),
-      vital_types: Object.entries(VITAL_DEFS).map(([k, d]) => ({ type: k, label: d.label, unit: d.unit, default_min: d.min, default_max: d.max, ...(d.bp ? BP_DEFAULT : {}) })),
+      vital_types: Object.entries(VITAL_DEFS).map(([k, d]) => ({
+        type: k, label: d.label, unit: d.unit, default_min: d.min, default_max: d.max, ...(d.bp ? BP_DEFAULT : {}),
+        // What a reading may be at all (WP2.4); the app checks the same before sending.
+        ...(VITAL_HARD_LIMITS[k] ? { hard_min: VITAL_HARD_LIMITS[k].min, hard_max: VITAL_HARD_LIMITS[k].max } : {}),
+        ...(d.bp ? { hard: BP_HARD_LIMITS } : {}),
+      })),
     };
   }
 
@@ -661,6 +710,8 @@ export class CarePlanService {
       window_end: t.windowEnd,
       flags: t.flags,
       review_status: t.reviewStatus,
+      // The RM's reason, for the caretaker when the proof is rejected (WP2.3).
+      review_note: t.reviewNote,
       acknowledged_at: t.acknowledgedAt,
       reminder_count: t.reminderCount,
       due_soon: this.dueSoon(t),
@@ -758,7 +809,11 @@ export class CarePlanService {
         out_of_range: tasks.filter((t) => t.outOfRange).length,
         adherence_pct: due ? Math.round((count('DONE') / due) * 100) : null,
       },
-      tasks: tasks.map((t) => this.taskDto(t, t.planId ? plans.get(t.planId) : null, { rules, files: filesOf(t.id) })),
+      tasks: tasks.map((t) => {
+        const dto = this.taskDto(t, t.planId ? plans.get(t.planId) : null, { rules, files: filesOf(t.id) });
+        // Proof the RM rejected is not shown to the family (QA R36, WP2.3).
+        return ctx.role === 'CLIENT' ? { ...dto, review_note: null, ...(t.reviewStatus === 'REJECTED' ? { photo_file_ids: [] } : {}) } : dto;
+      }),
       report: report ? this.reportDto(report) : null,
     };
   }
@@ -810,6 +865,7 @@ export class CarePlanService {
     const ctx = await this.access.resolve(user, task.placementId, { write: true });
     if (ctx.role !== 'STAFF') throw new BadRequestException('Only the caretaker ticks the checklist.');
     assertLoggableDate(dateStr(task.taskDate));
+    await this.access.assertOnDuty(ctx, dateStr(task.taskDate));
     return { task, ctx };
   }
 
@@ -875,6 +931,7 @@ export class CarePlanService {
         const sys = Number(raw.systolic);
         const dia = Number(raw.diastolic);
         if (!(sys > 0) || !(dia > 0)) throw new BadRequestException('Blood pressure needs value.systolic and value.diastolic.');
+        assertPossibleBp(sys, dia);
         value = { systolic: sys, diastolic: dia, unit: 'mmHg' };
         readingText = `${sys}/${dia} mmHg`;
         outOfRange = sys < v.systolic_min! || sys > v.systolic_max! || dia < v.diastolic_min! || dia > v.diastolic_max!;
@@ -882,6 +939,7 @@ export class CarePlanService {
       } else {
         const n = Number(raw.value);
         if (!Number.isFinite(n)) throw new BadRequestException('This check needs value.value (a number).');
+        assertPossible(v?.type ?? '', n, VITAL_DEFS[v?.type ?? '']?.label ?? 'The reading');
         const unit = VITAL_DEFS[v?.type ?? '']?.unit;
         value = { value: n, unit };
         readingText = `${n} ${unit ?? ''}`.trim();

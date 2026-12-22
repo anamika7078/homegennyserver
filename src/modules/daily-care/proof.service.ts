@@ -4,6 +4,7 @@ import { AuthUser } from '../../common/guards/branch-scope.util';
 import { CareAccessService, addDays, dateStr, istNow, parseDate } from './care-access.service';
 import { CareSettingsService } from './care-settings.service';
 import { istDate } from './proof-rules';
+import { SELFIE_TAGS } from './care-files.service';
 
 const MAX_RANGE_DAYS = 31;
 
@@ -62,10 +63,19 @@ export class ProofService {
           },
           orderBy: [{ createdAt: 'asc' }],
         });
-    const taskIds = [...new Set(files.map((f) => f.taskId).filter((x): x is string => !!x))];
+    let taskIds = [...new Set(files.map((f) => f.taskId).filter((x): x is string => !!x))];
     const tasks = taskIds.length
       ? await this.prisma.careTask.findMany({ where: { id: { in: taskIds } } })
       : [];
+    // The family never sees a check-in selfie, nor proof the RM rejected (WP2.3).
+    if (ctx.role === 'CLIENT') {
+      const rejected = new Set(tasks.filter((t) => t.reviewStatus === 'REJECTED').map((t) => t.id));
+      for (let i = files.length - 1; i >= 0; i--) {
+        const f = files[i];
+        if ((f.tag && SELFIE_TAGS.includes(f.tag)) || (f.taskId && rejected.has(f.taskId))) files.splice(i, 1);
+      }
+      taskIds = taskIds.filter((id) => !rejected.has(id));
+    }
     const taskById = new Map(tasks.map((t) => [t.id, t]));
     const gpsRadius = await this.settings.get('gps_radius_m');
 
