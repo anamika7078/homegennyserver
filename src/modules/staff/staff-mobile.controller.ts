@@ -936,7 +936,7 @@ export class StaffMobileController {
         sentAt: n.sentAt ?? n.createdAt,
         // e.g. QUIZ_RESCHEDULED / QUIZ_PASSED / QUIZ_FAILED — lets the app deep-link.
         type: n.template ?? null,
-        data: n.payload ?? {},
+        data: (({ push: _push, ...rest }) => rest)((n.payload ?? {}) as Record<string, unknown>),
       })),
       unread: rows.filter((n) => n.readAt === null).length,
     };

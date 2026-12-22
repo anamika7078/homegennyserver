@@ -26,7 +26,9 @@ export class NotificationsController {
   }
 
   @Patch('in-app/:id/read')
-  @Roles(UserRole.HR, UserRole.ADMIN, UserRole.RM, UserRole.BM, UserRole.FINANCE)
+  // Staff and families mark their own alerts read from the app (QA R1); the
+  // service only ever touches the caller's own rows for these roles.
+  @Roles(UserRole.HR, UserRole.ADMIN, UserRole.RM, UserRole.BM, UserRole.FINANCE, UserRole.STAFF, UserRole.CLIENT)
   @ApiOperation({ summary: 'Mark in-app notification as read' })
   async markRead(@Param('id') id: string, @Req() req: any) {
     return this.service.markAsRead(id, req.user.id, req.user.role);

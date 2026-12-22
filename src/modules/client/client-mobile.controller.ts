@@ -817,6 +817,9 @@ export class ClientMobileController {
         body: n.body,
         read: n.readAt !== null,
         sentAt: n.sentAt ?? n.createdAt,
+        // The app opens the related screen from these (QA R1); `push` is the relay's own note.
+        type: n.template ?? null,
+        data: (({ push: _push, ...rest }) => rest)((n.payload ?? {}) as Record<string, unknown>),
       })),
       unread: rows.filter((n) => n.readAt === null).length,
     };
