@@ -9,6 +9,7 @@ import { Response } from 'express';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles, UserRole } from '../auth/decorators/roles.decorator';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { IncidentsService, MAX_COMPLAINT_PHOTOS, MAX_COMPLAINT_PHOTO_BYTES } from '../incidents/incidents.service';
 import { TrackingService } from '../tracking/tracking.service';
@@ -515,6 +516,34 @@ export class ClientMobileController {
               ${body?.preferred_date ? new Date(body.preferred_date) : null}::date,
               ${req.user.id}::uuid)
       RETURNING id, status, created_at`;
+
+    // QA R11 / WP1.9: tell the RM (or the branch's BMs when the placement has
+    // no RM) — before this nobody in the office heard about it.
+    const notifyIds = placement.rmId
+      ? [placement.rmId]
+      : (
+          await this.prisma.user.findMany({
+            where: { role: 'BM', isActive: true, ...(placement.branchId ? { branchId: placement.branchId } : {}) },
+            select: { id: true },
+          })
+        ).map((u) => u.id);
+    if (notifyIds.length) {
+      const staff = await this.prisma.staffApplicant.findUnique({ where: { id: placement.staffId }, select: { fullName: true } });
+      await this.prisma.notification
+        .createMany({
+          data: notifyIds.map((userId) => ({
+            userId,
+            title: 'Family asked to replace staff',
+            body: `${customer.customerName ?? 'A family'} wants ${staff?.fullName ?? 'their staff member'} replaced: ${reason.slice(0, 140)}`,
+            template: 'REPLACEMENT_REQUESTED',
+            payload: { replacement_id: row.id, placement_id: placement.id, client_id: customer.id } as Prisma.InputJsonValue,
+            channel: 'IN_APP' as const,
+            status: 'SENT',
+            sentAt: new Date(),
+          })),
+        })
+        .catch(() => undefined);
+    }
 
     return {
       success: true,

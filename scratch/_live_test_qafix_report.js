@@ -109,6 +109,13 @@ const msgOf = (r) => {
     return { pass: r.status < 500, note: `${r.status}` };
   });
 
+  await check('R11', 'WP1.9', 'RM sees families\' replacement requests', async () => {
+    const rm = (await req('POST', '/auth/login', { body: { phone: QA.rm, password: 'hg' } })).body?.access_token;
+    const r = await req('GET', '/rm/replacements', { token: rm });
+    const fam = await req('GET', '/rm/replacements', { token: family });
+    return { pass: r.status === 200 && Array.isArray(r.body?.items) && fam.status === 403, note: `rm ${r.status}, family ${fam.status}` };
+  });
+
   await check('R42', 'WP1.12', 'Account deletion request route exists', async () => {
     const r = await req('GET', '/me/account-deletion', { token: hourly });
     return { pass: r.status === 200, note: `${r.status}` };

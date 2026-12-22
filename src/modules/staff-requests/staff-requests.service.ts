@@ -527,6 +527,74 @@ export class StaffRequestsService {
     return this.getForStaffUser(row.id);
   }
 
+  /** Replacement requests the office user may act on (QA R11 / WP1.9). */
+  async listReplacements(user: AuthUser, q: { status?: string }) {
+    const status = (q.status ?? 'UNDER_RM_REVIEW').trim().toUpperCase();
+    const rows = await this.prisma.$queryRaw<
+      {
+        id: string; status: string; reason: string; preferred_date: Date | null; resolution: string | null;
+        created_at: Date; placement_id: string | null; client_id: string; rm_id: string | null; branch_id: string | null;
+        client_name: string | null; staff_name: string | null; staff_code: string | null; rm_name: string | null;
+        staff_request_no: string | null;
+      }[]
+    >`SELECT rr.id, rr.status, rr.reason, rr.preferred_date, rr.resolution, rr.created_at, rr.placement_id,
+             rr.client_id, rr.rm_id, rr.branch_id,
+             fc.customer_name AS client_name, sa.full_name AS staff_name, sa.staff_code, u.full_name AS rm_name,
+             (SELECT sr.request_no FROM staff_requests sr
+               WHERE sr.replacement_request_id = rr.id AND sr.status <> 'CANCELLED' LIMIT 1) AS staff_request_no
+        FROM replacement_requests rr
+        LEFT JOIN finance_customers fc ON fc.id = rr.client_id
+        LEFT JOIN staff_applicants sa ON sa.id = rr.staff_id
+        LEFT JOIN users u ON u.id = rr.rm_id
+       WHERE (${status} = 'ALL' OR rr.status = ${status})
+         AND (${user.role} = 'ADMIN'
+              OR (${user.role} = 'BM' AND (${user.branchId ?? null}::uuid IS NULL OR rr.branch_id = ${user.branchId ?? null}::uuid))
+              OR (${user.role} = 'RM' AND (rr.rm_id = ${user.id}::uuid
+                   OR (rr.rm_id IS NULL AND rr.branch_id = ${user.branchId ?? null}::uuid))))
+       ORDER BY rr.created_at DESC
+       LIMIT 200`;
+    const items = rows.map((r) => ({
+      id: r.id,
+      status: r.status,
+      reason: r.reason,
+      preferred_date: r.preferred_date ? r.preferred_date.toISOString().slice(0, 10) : null,
+      resolution: r.resolution,
+      raised_at: r.created_at,
+      placement_id: r.placement_id,
+      client_id: r.client_id,
+      client_name: r.client_name,
+      staff_name: r.staff_name,
+      staff_code: r.staff_code,
+      rm_name: r.rm_name,
+      staff_request_no: r.staff_request_no,
+    }));
+    return { items, total: items.length };
+  }
+
+  /** Close a replacement request without replacing; the family sees the note. */
+  async rejectReplacement(user: AuthUser, replacementId: string, body: { note?: string }) {
+    const note = String(body.note ?? '').trim();
+    if (note.length < 5) throw new BadRequestException('Please write a short note for the family (at least 5 characters).');
+    const [rr] = await this.prisma.$queryRaw<{ id: string; client_id: string; branch_id: string | null; rm_id: string | null; status: string }[]>`
+      SELECT id, client_id, branch_id, rm_id, status FROM replacement_requests WHERE id = ${replacementId}::uuid`;
+    if (!rr) throw new NotFoundException('Replacement request not found.');
+    if (user.role === 'RM' && rr.rm_id && rr.rm_id !== user.id) throw new ForbiddenException('This replacement belongs to another RM.');
+    if (user.role === 'BM' && user.branchId && rr.branch_id && rr.branch_id !== user.branchId) throw new ForbiddenException('Not your branch.');
+    if (rr.status !== 'UNDER_RM_REVIEW') throw new BadRequestException(`This replacement request is already ${rr.status}.`);
+    await this.prisma.$executeRaw`
+      UPDATE replacement_requests
+         SET status = 'REJECTED', resolution = ${note}, resolved_at = NOW(), updated_at = NOW()
+       WHERE id = ${rr.id}::uuid`;
+    await this.notify(
+      [await this.clientUserId(rr.client_id)],
+      'Replacement request closed',
+      `Your RM closed the replacement request: ${note}`,
+      'REPLACEMENT_REJECTED',
+      { replacement_id: rr.id },
+    );
+    return { id: rr.id, status: 'REJECTED', resolution: note };
+  }
+
   /** A client's replacement request, turned into a request for new staff. */
   async convertReplacement(user: AuthUser, replacementId: string, body: Record<string, unknown>) {
     const [rr] = await this.prisma.$queryRaw<
@@ -544,8 +612,45 @@ export class StaffRequestsService {
     // Default the ask to "the same kind of person, on the same terms".
     const [staff, placement] = await Promise.all([
       rr.staff_id ? this.prisma.staffApplicant.findUnique({ where: { id: rr.staff_id }, select: { series: true } }) : null,
-      rr.placement_id ? this.prisma.placement.findUnique({ where: { id: rr.placement_id }, select: { placementType: true, shiftHours: true } }) : null,
+      rr.placement_id ? this.prisma.placement.findUnique({ where: { id: rr.placement_id }, select: { placementType: true, shiftHours: true, metadata: true } }) : null,
     ]);
+    // QA R11 / WP1.9: carry the household's details over, so a care
+    // replacement does not stop at "patient_age is required". First the
+    // request the placement filled; else the placement's care plan.
+    const carried: Record<string, unknown> = {};
+    const origId = ((placement?.metadata ?? {}) as Record<string, unknown>).staff_request_id;
+    const orig = typeof origId === 'string'
+      ? await this.prisma.staffRequest.findUnique({
+          where: { id: origId },
+          select: { requirements: true, careNeeds: true, genderPref: true, language: true },
+        }).catch(() => null)
+      : null;
+    if (orig) {
+      carried.requirements = orig.requirements;
+      if (orig.careNeeds) carried.care_needs = orig.careNeeds;
+      if (orig.genderPref) carried.gender_pref = orig.genderPref;
+      if (orig.language) carried.language = orig.language;
+    } else if (rr.placement_id && (staff?.series === 'UNSKILLED_CARE' || staff?.series === 'SKILLED_CARE')) {
+      const plan = await this.prisma.carePlan.findFirst({
+        where: { placementId: rr.placement_id, status: 'ACTIVE' },
+        orderBy: { version: 'desc' },
+        select: { patient: true },
+      });
+      const pt = (plan?.patient ?? {}) as Record<string, unknown>;
+      if (pt.age != null) {
+        carried.requirements = {
+          patient_age: pt.age,
+          mobility: pt.mobility,
+          ...(pt.gender ? { patient_gender: pt.gender } : {}),
+          conditions: Array.isArray(pt.conditions) ? pt.conditions : [],
+        };
+      }
+    }
+    if ((staff?.series === 'UNSKILLED_CARE' || staff?.series === 'SKILLED_CARE') && !carried.requirements && !body.requirements) {
+      throw new BadRequestException(
+        "We do not have the patient's details for this home yet. Use New request and fill them in, or add a care plan first.",
+      );
+    }
     const home = await this.prisma.financeCustomer.findUnique({ where: { id: rr.client_id }, select: { address: true } });
     const merged: Record<string, unknown> = {
       series: staff?.series,
@@ -557,6 +662,7 @@ export class StaffRequestsService {
       // A replacement is wanted soon: tomorrow 09:00 unless the RM says otherwise.
       start_date: addDaysIso(todayIst(), 1),
       start_time: '09:00',
+      ...carried,
       ...body,
     };
     const fields = { ...this.parseRequestBody(merged) };

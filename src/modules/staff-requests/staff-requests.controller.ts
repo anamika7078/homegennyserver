@@ -182,6 +182,20 @@ export class RmStaffRequestsController {
     return this.svc.cancelByRm(req.user, id, body);
   }
 
+  @Get('replacements')
+  @ApiOperation({ summary: "Families' replacement requests — RM: own + unassigned in branch; BM: branch; Admin: all" })
+  @ApiQuery({ name: 'status', required: false, description: 'UNDER_RM_REVIEW (default), APPROVED, REJECTED or ALL' })
+  replacements(@Req() req: { user: AuthUser }, @Query() q: { status?: string }) {
+    return this.svc.listReplacements(req.user, q);
+  }
+
+  @Post('replacements/:id/reject')
+  @ApiOperation({ summary: 'Close a replacement request without replacing; the family is told why' })
+  @ApiBody({ schema: { type: 'object', required: ['note'], properties: { note: { type: 'string' } } } })
+  rejectReplacement(@Req() req: { user: AuthUser }, @Param('id') id: string, @Body() body: { note?: string }) {
+    return this.svc.rejectReplacement(req.user, id, body ?? {});
+  }
+
   @Post('replacements/:id/convert')
   @ApiOperation({ summary: "Turn a client's replacement request into a staff request (same series and terms unless overridden)" })
   convert(@Req() req: { user: AuthUser }, @Param('id') id: string, @Body() body: Record<string, unknown>) {
