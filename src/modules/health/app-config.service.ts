@@ -29,6 +29,7 @@ export const APP_FEATURES = {
   replace_staff: 'Family: replace staff',
   document_reupload: 'Staff: re-upload a rejected document',
   checkin_selfie: 'Staff: a camera selfie is required to check in (server refuses a check-in without one)',
+  no_show_alerts: 'Server: no-show alerts to the RM (30 min) and family (60 min), and absent at day end',
   care_needs_checkin: 'Staff: care tasks, readings and meal logs only while checked in at the house',
   proof_camera_time: 'Care proof: a photo without the camera\'s own time goes to the RM for review',
 } as const;

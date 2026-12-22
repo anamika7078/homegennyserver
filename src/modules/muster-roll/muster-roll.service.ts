@@ -298,8 +298,9 @@ ${audit}
 
   private async saveSigned(
     clientId: string, model: MusterModel,
-    data: { status: 'SIGNED_DIGITAL' | 'SIGNED_PAPER'; method: 'CLIENT_APP' | 'PAPER_UPLOAD'; by: string; name: string | null; scanKey?: string; scanMime?: string; note?: string | null },
+    data: { status: 'SIGNED_DIGITAL' | 'SIGNED_PAPER'; method: 'CLIENT_APP' | 'PAPER_UPLOAD'; by: string; name: string | null; scanKey?: string; scanMime?: string; note?: string | null; upTo?: string | null },
   ) {
+    const upToNote = data.upTo ? `Signed up to ${data.upTo}` : null;
     const all = await this.rolls(clientId, model.month, model.year);
     if (all.some((r) => r.lockedAt && r.status !== 'SUPERSEDED')) {
       throw new BadRequestException('This month\'s muster roll is locked with an approved invoice — corrections go through Finance.');
@@ -310,7 +311,8 @@ ${audit}
         data: {
           clientId, periodMonth: model.month, periodYear: model.year, version, status: data.status,
           snapshot: model as unknown as Prisma.InputJsonValue, signMethod: data.method, signedBy: data.by,
-          signedName: data.name, scanKey: data.scanKey ?? null, scanMime: data.scanMime ?? null, note: data.note ?? null,
+          signedName: data.name, scanKey: data.scanKey ?? null, scanMime: data.scanMime ?? null,
+          note: [upToNote, data.note].filter(Boolean).join(' · ') || null,
         },
       }),
       this.prisma.musterRoll.updateMany({
@@ -330,13 +332,13 @@ ${audit}
         RETURNING sda.id`,
       clientId,
       `${model.year}-${String(model.month).padStart(2, '0')}-01`,
-      `${model.year}-${String(model.month).padStart(2, '0')}-${String(model.days_in_month).padStart(2, '0')}`,
+      data.upTo ?? `${model.year}-${String(model.month).padStart(2, '0')}-${String(model.days_in_month).padStart(2, '0')}`,
       data.status === 'SIGNED_PAPER' ? 'APPROVED_PAPER' : 'APPROVED',
       data.by,
       `Muster roll ${model.month_label} v${version} ${data.method === 'CLIENT_APP' ? 'signed in the app' : 'signed on paper'}`,
     );
     this.logger.log(`[MUSTER_ROLL] ${clientId} ${model.month_label} v${version} ${data.status}: ${confirmed.length} day(s) confirmed`);
-    return { id: roll.id, version, status: roll.status, days_confirmed: confirmed.length };
+    return { id: roll.id, version, status: roll.status, days_confirmed: confirmed.length, signed_up_to: data.upTo ?? null };
   }
 
   /** The client signs the month's roll in the app (their name, as they sign). */
@@ -346,7 +348,17 @@ ${audit}
     if (name.length < 2) throw new BadRequestException('Type your name as you sign the muster roll.');
     const model = await this.build(clientId, body.month, body.year);
     if (!model.rows.length) throw new BadRequestException('No staff worked at your home in that month.');
-    return this.saveSigned(clientId, model, { status: 'SIGNED_DIGITAL', method: 'CLIENT_APP', by: user.id, name });
+    // A month still running is signed only up to yesterday (QA WP2.7): the
+    // days still to come are not confirmed by it.
+    const today = new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
+    const first = `${model.year}-${String(model.month).padStart(2, '0')}-01`;
+    const last = `${model.year}-${String(model.month).padStart(2, '0')}-${String(model.days_in_month).padStart(2, '0')}`;
+    let upTo: string | null = null;
+    if (today <= last) {
+      if (today <= first) throw new BadRequestException('This month has not had a full day yet — sign it once a day is over.');
+      upTo = new Date(Date.parse(`${today}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+    }
+    return this.saveSigned(clientId, model, { status: 'SIGNED_DIGITAL', method: 'CLIENT_APP', by: user.id, name, upTo });
   }
 
   /** The RM uploads the paper roll the client signed and stamped. */

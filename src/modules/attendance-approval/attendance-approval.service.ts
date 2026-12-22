@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { Prisma, StaffAttendanceStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -27,13 +27,28 @@ interface DayRow {
   created_at: Date;
   check_in: Date | null;
   check_out: Date | null;
+  closed: boolean;
 }
+
+/**
+ * A day the family can answer (QA R30, WP2.7): it is over (before today in
+ * India), or nobody is on duty for it any more — no shift of that placement
+ * begun on or before it is still open. Used as SQL on the alias `sda`.
+ */
+const DAY_CLOSED = `(
+  sda.attendance_date < (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+  OR NOT EXISTS (
+    SELECT 1 FROM shift_logs o
+     WHERE o.placement_id = sda.placement_id AND o.staff_id = sda.staff_id
+       AND o.check_in_at IS NOT NULL AND o.check_out_at IS NULL
+       AND o.shift_date <= sda.attendance_date))`;
+const OPEN_DAY_MESSAGE = 'You can confirm or dispute a day once the staff member has checked out, or the day is over.';
 
 const DAY_SELECT = `
   SELECT sda.id, sda.attendance_date::text AS date, sda.staff_id, sa.full_name AS staff_name, sa.staff_code,
          sda.placement_id, p.client_id, fc.customer_name, sda.status::text AS status, sda.hours_worked,
          sda.source, sda.client_status, sda.client_note, sda.client_action_at, sda.resolution_note, sda.created_at,
-         sl.check_in_at AS check_in, sl.check_out_at AS check_out
+         sl.check_in_at AS check_in, sl.check_out_at AS check_out, ${DAY_CLOSED} AS closed
     FROM staff_daily_attendance sda
     JOIN placements p ON p.id = sda.placement_id
     JOIN staff_applicants sa ON sa.id = sda.staff_id
@@ -96,6 +111,8 @@ export class AttendanceApprovalService {
       check_in_ist: istClock(r.check_in),
       check_out_ist: istClock(r.check_out),
       source: r.source,
+      /** False while the staff member is still on duty that day: Confirm / Dispute wait (WP2.7). */
+      closed: r.closed,
       client_status: r.client_status,
       client_note: r.client_note,
       client_action_at: r.client_action_at ? new Date(r.client_action_at).toISOString() : null,
@@ -150,6 +167,7 @@ export class AttendanceApprovalService {
          FROM placements p
         WHERE p.id = sda.placement_id AND p.client_id = $2::uuid
           AND sda.source = 'STAFF_APP' AND sda.client_status IN ('PENDING','DEEMED')
+          AND ${DAY_CLOSED}
           AND (cardinality($3::uuid[]) = 0 OR sda.id = ANY($3::uuid[]))
           AND ($4::date IS NULL OR sda.attendance_date >= $4::date)
           AND ($5::date IS NULL OR sda.attendance_date <= $5::date)
@@ -159,7 +177,14 @@ export class AttendanceApprovalService {
     );
     if (ids.length && updated.length < ids.length) {
       const missing = ids.filter((i) => !updated.some((u) => u.id === i));
-      this.logger.warn(`[ATTENDANCE_APPROVE] client ${c.id}: ${missing.length} id(s) not waiting or not theirs`);
+      this.logger.warn(`[ATTENDANCE_APPROVE] client ${c.id}: ${missing.length} id(s) not waiting, still on duty, or not theirs`);
+      // One day asked for and refused: say why (WP2.7).
+      if (ids.length === 1 && !updated.length) {
+        const [day] = await this.sql<DayRow[]>(`${DAY_SELECT} WHERE sda.id = $1::uuid AND p.client_id = $2::uuid`, ids[0], c.id);
+        if (!day) throw new NotFoundException('That day is not one of yours.');
+        if (!day.closed) throw new BadRequestException(OPEN_DAY_MESSAGE);
+        throw new ConflictException(`This day is already ${day.client_status.toLowerCase().replace('_', ' ')}.`);
+      }
     }
     return { approved: updated.length, ids: updated.map((u) => u.id) };
   }
@@ -180,8 +205,11 @@ export class AttendanceApprovalService {
     const [day] = await this.sql<DayRow[]>(`${DAY_SELECT} WHERE sda.id = $1::uuid AND p.client_id = $2::uuid`, id, c.id);
     if (!day) throw new NotFoundException('That day is not one of yours.');
     if (day.source !== 'STAFF_APP') throw new BadRequestException('This day was entered by the office — raise it with your RM.');
-    if (!['PENDING', 'DEEMED', 'APPROVED'].includes(day.client_status)) {
-      throw new BadRequestException(`This day is already ${day.client_status.toLowerCase().replace('_', ' ')}.`);
+    if (!day.closed) throw new BadRequestException(OPEN_DAY_MESSAGE);
+    // Only a day still waiting on the family (WP2.7): once confirmed it is
+    // settled, and the second of two taps at once is refused below.
+    if (!['PENDING', 'DEEMED'].includes(day.client_status)) {
+      throw new ConflictException(`This day is already ${day.client_status.toLowerCase().replace('_', ' ')}. Tell your RM if it is wrong.`);
     }
     const [released] = await this.sql<{ n: number }[]>(
       `SELECT COUNT(*)::int AS n FROM payroll_records
@@ -192,13 +220,17 @@ export class AttendanceApprovalService {
     if (released?.n) {
       throw new BadRequestException('This day is already on an approved invoice. Tell your RM — Finance will correct it.');
     }
-    await this.sql(
+    // Guarded: changes the day only while it is still waiting, so a confirm
+    // and a dispute sent together leave one result (QA R25).
+    const changed = await this.sql<{ id: string }[]>(
       `UPDATE staff_daily_attendance
           SET client_status = 'DISPUTED', client_action_at = NOW(), client_action_by = $2::uuid,
               client_note = $3, updated_at = NOW()
-        WHERE id = $1::uuid`,
+        WHERE id = $1::uuid AND client_status IN ('PENDING','DEEMED')
+        RETURNING id`,
       id, user.id, actual ? `${actual}: ${reason}` : reason,
     );
+    if (!changed.length) throw new ConflictException('This day was just answered — refresh to see it.');
     const [p] = await this.sql<{ rm_id: string | null; assigned_rm_id: string | null }[]>(
       `SELECT p.rm_id, sa.assigned_rm_id FROM placements p JOIN staff_applicants sa ON sa.id = p.staff_id WHERE p.id = $1::uuid`,
       day.placement_id,
@@ -214,6 +246,60 @@ export class AttendanceApprovalService {
     );
     const [after] = await this.sql<DayRow[]>(`${DAY_SELECT} WHERE sda.id = $1::uuid`, id);
     return this.shape(after);
+  }
+
+  /**
+   * "Raise an issue" from the family's attendance screen (QA R22, WP2.7).
+   * It used to file an "Attendance fraud" incident for anything, a late
+   * arrival included. Now it is about a day: a closed day still waiting on
+   * the family is disputed (LATE, LEFT_EARLY, ABSENT, OTHER) and lands in the
+   * RM's Disputes list; a day still running goes to the RM as a note, and the
+   * family can dispute it once it is over. `null` when there is no staff-app
+   * day to attach it to (the caller files an ordinary complaint).
+   */
+  async reportIssue(user: Actor, body: { kind?: string; message?: string; date?: string; staff_id?: string }) {
+    const c = await this.customerFor(user.id);
+    const message = String(body.message ?? '').trim();
+    if (message.length < 5) throw new BadRequestException('Say what happened (at least 5 characters).');
+    const kinds: Record<string, string> = { LATE: 'LATE', LATE_ARRIVAL: 'LATE', LEFT_EARLY: 'LEFT_EARLY', ABSENT: 'ABSENT', NO_SHOW: 'ABSENT', WRONG_TIME: 'OTHER', OTHER: 'OTHER' };
+    let actual = kinds[String(body.kind ?? '').toUpperCase()] ?? null;
+    if (!actual) {
+      const m = message.toLowerCase();
+      actual = /\blate\b/.test(m) ? 'LATE' : /left early|early leave/.test(m) ? 'LEFT_EARLY' : /did not (show|come)|absent|no show/.test(m) ? 'ABSENT' : 'OTHER';
+    }
+    const today = new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
+    const date = body.date && /^\d{4}-\d{2}-\d{2}$/.test(body.date) ? body.date : today;
+    const [day] = await this.sql<DayRow[]>(
+      `${DAY_SELECT}
+        WHERE p.client_id = $1::uuid AND sda.source = 'STAFF_APP' AND sda.attendance_date = $2::date
+          AND ($3::uuid IS NULL OR sda.staff_id = $3::uuid)
+        ORDER BY sda.created_at DESC LIMIT 1`,
+      c.id, date, body.staff_id ?? null,
+    );
+    if (!day) return null;
+    if (day.closed && ['PENDING', 'DEEMED'].includes(day.client_status)) {
+      const shaped = await this.disputeByClient(user, day.id, { reason: message, actual });
+      return { kind: 'DISPUTE' as const, day: shaped, message: 'Sent to your Relationship Manager as a dispute of the day. The day is not paid or billed until it is resolved.' };
+    }
+    // Still running (or already answered): the RM hears it now, with the family's own words.
+    const [p] = await this.sql<{ rm_id: string | null; assigned_rm_id: string | null }[]>(
+      `SELECT p.rm_id, sa.assigned_rm_id FROM placements p JOIN staff_applicants sa ON sa.id = p.staff_id WHERE p.id = $1::uuid`,
+      day.placement_id,
+    );
+    await this.notify(
+      [p?.rm_id ?? p?.assigned_rm_id],
+      'Family reports an attendance issue',
+      `${c.customerName} about ${day.staff_name} on ${day.date} (${actual.toLowerCase().replace('_', ' ')}): "${message}".`,
+      'ATTENDANCE_ISSUE_REPORTED',
+      { attendance_id: day.id, placement_id: day.placement_id, date: day.date, kind: actual },
+    );
+    return {
+      kind: 'NOTE' as const,
+      day: this.shape(day),
+      message: day.closed
+        ? `Your Relationship Manager has been told. This day is already ${day.client_status.toLowerCase().replace('_', ' ')}.`
+        : 'Your Relationship Manager has been told. You can dispute the day once it is over.',
+    };
   }
 
   // ── RM ─────────────────────────────────────────────────────────────────

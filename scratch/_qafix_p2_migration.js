@@ -1,6 +1,7 @@
 /**
  * QA fix P2 (QA_FIX_PLAN.md, 2026-12-22): database changes for phase P2.
  *
+ *   WP2.5  recipient-less "Attendance Warning" notifications are removed.
  *   WP2.3  care_tasks.review_status may also be REJECTED: the RM rejects a
  *          proof with a reason. The check constraint is replaced by one that
  *          allows every old value plus REJECTED, in one transaction, so no
@@ -16,6 +17,15 @@ require('dotenv').config();
 const REVIEW_STATUSES = ['NONE', 'PENDING', 'APPROVED', 'REJECTED', 'ESCALATED', 'EXCEPTION'];
 
 const STEPS = [
+  {
+    // WP2.5: the old checkUnmarkedAttendance cron filed one recipient-less
+    // "Attendance Warning" per office employee per day into the shared HR /
+    // Admin inbox (448 by 2026-12-22). The cron no longer does; these rows
+    // carry no action and belong to no one, so they go. Nothing else is touched.
+    label: 'remove recipient-less "Attendance Warning" rows (WP2.5)',
+    sql: `DELETE FROM notifications WHERE user_id IS NULL AND title = 'Attendance Warning' AND template IS NULL`,
+    count: true,
+  },
   {
     label: 'care_tasks review_status allows REJECTED (WP2.3)',
     sql: `ALTER TABLE care_tasks DROP CONSTRAINT IF EXISTS care_tasks_review_status_check;
@@ -37,8 +47,8 @@ async function main() {
   try {
     await c.query('BEGIN');
     for (const step of STEPS) {
-      await c.query(step.sql);
-      console.log(`  ok    ${step.label}`);
+      const r = await c.query(step.sql);
+      console.log(`  ok    ${step.label}${step.count ? ` (${r.rowCount ?? 0} row(s))` : ''}`);
     }
     await c.query('COMMIT');
     const { rows } = await c.query(`SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = 'care_tasks_review_status_check'`);

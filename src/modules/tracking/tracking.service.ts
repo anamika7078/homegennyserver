@@ -93,6 +93,21 @@ function shiftPoint(lat: unknown, lng: unknown): Point | null {
   }
   return optPoint(lat, lng);
 }
+/** D3: the RM is alerted this long after the shift start with no check-in, the family later. */
+const NO_SHOW_RM_MIN = 30;
+const NO_SHOW_FAMILY_MIN = 60;
+/** "1 h 05 m", never "65 min" (QA L24). */
+function lateText(min: number): string {
+  if (min < 60) return `${min} min`;
+  return `${Math.floor(min / 60)} h ${String(min % 60).padStart(2, '0')} m`;
+}
+function istDateOf(d: Date): string {
+  return new Date(d.getTime() + 330 * 60_000).toISOString().slice(0, 10);
+}
+function istMinutesOf(d: Date): number {
+  const x = new Date(d.getTime() + 330 * 60_000);
+  return x.getUTCHours() * 60 + x.getUTCMinutes();
+}
 /** Why a check-in or check-out waits for the RM: away from the house (D1) or no location (D2). */
 type Hold = 'FAR' | 'NO_LOCATION' | null;
 function holdOf(point: Point | null, distance: number | null): Hold {
@@ -363,6 +378,164 @@ export class TrackingService {
     return marked;
   }
 
+  // ── no-shows (QA WP2.5, D3) ───────────────────────────────────────────────
+
+  /**
+   * Today's placements whose staff member has not checked in, with how late
+   * they are. A placement counts when it is trial or confirmed, has started,
+   * has not ended, is not on its weekly off, is a one-time visit only on its
+   * day, and has no leave or office entry for today. A live-in already on
+   * duty (open stay) is not a no-show. `withStartOnly`: only those with a
+   * known shift start (the alerts need it; the day-end absent does not).
+   */
+  async noShows(opts: { withStartOnly: boolean; rmId?: string; branchId?: string }) {
+    const { date: today, hhmm } = istNow();
+    const day = dbDate(today);
+    const dow = new Date(`${today}T00:00:00Z`).getUTCDay();
+    const nowMin = Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5));
+    const mine = opts.rmId
+      ? (await this.prisma.staffApplicant.findMany({ where: { assignedRmId: opts.rmId }, select: { id: true } })).map((x) => x.id)
+      : [];
+    const rows = await this.prisma.placement.findMany({
+      where: {
+        status: { in: [...ACTIVE] },
+        ...(opts.withStartOnly ? { shiftStart: { not: null } } : {}),
+        ...(opts.rmId ? { OR: [{ rmId: opts.rmId }, { staffId: { in: mine } }] } : {}),
+        ...(opts.branchId ? { branchId: opts.branchId } : {}),
+      },
+    });
+    const staffRows = rows.length
+      ? await this.prisma.staffApplicant.findMany({
+          where: { id: { in: [...new Set(rows.map((p) => p.staffId))] } },
+          select: { id: true, fullName: true, mobile: true, assignedRmId: true },
+        })
+      : [];
+    const staffById = new Map(staffRows.map((x) => [x.id, x]));
+    const all = rows.map((p) => ({ ...p, staff: staffById.get(p.staffId) ?? { id: p.staffId, fullName: 'Staff', mobile: '', assignedRmId: null } }));
+    const out: { placement: (typeof all)[number]; startMin: number | null; lateMin: number | null }[] = [];
+    for (const p of all) {
+      const m = meta(p);
+      if (m.visit_type === 'ONE_TIME') {
+        const visit = (m.visit_date as string | undefined) ?? p.trialStartDate?.toISOString().slice(0, 10);
+        if (visit !== today) continue;
+      } else if (p.trialStartDate && p.trialStartDate.toISOString().slice(0, 10) > today) continue;
+      if (p.exitDate && p.exitDate.toISOString().slice(0, 10) <= today) continue;
+      if (p.weeklyOffDay !== null && p.weeklyOffDay === dow) continue;
+      const checkedIn = await this.prisma.shiftLog.findFirst({
+        where: { staffId: p.staffId, placementId: p.id, OR: [{ shiftDate: day, checkInAt: { not: null } }, { checkInAt: { not: null }, checkOutAt: null }] },
+        select: { id: true },
+      });
+      if (checkedIn) continue;
+      // Leave, or a day the office already entered (absent, half day…), is not a no-show.
+      const entered = await this.prisma.staffDailyAttendance.findFirst({
+        where: { staffId: p.staffId, attendanceDate: day, OR: [{ status: 'LEAVE' }, { placementId: p.id, source: { not: 'STAFF_APP' } }] },
+        select: { id: true },
+      });
+      if (entered) continue;
+      const startMin = p.shiftStart && /^\d{2}:\d{2}$/.test(p.shiftStart) ? Number(p.shiftStart.slice(0, 2)) * 60 + Number(p.shiftStart.slice(3, 5)) : null;
+      // Placed later today than the shift's start: the first day starts tomorrow.
+      const createdToday = istDateOf(p.createdAt) === today;
+      const createdMin = createdToday ? istMinutesOf(p.createdAt) : -1;
+      if (startMin !== null && createdToday && createdMin > startMin) continue;
+      out.push({ placement: p, startMin, lateMin: startMin === null ? null : nowMin - startMin });
+    }
+    return out;
+  }
+
+  /** Has this alert already gone out for this placement today? */
+  private async alerted(template: string, placementId: string, date: string) {
+    const rows = await this.prisma.$queryRaw<{ n: number }[]>`
+      SELECT count(*)::int AS n FROM notifications
+       WHERE template = ${template} AND payload->>'placement_id' = ${placementId} AND payload->>'date' = ${date}`;
+    return (rows[0]?.n ?? 0) > 0;
+  }
+
+  /**
+   * Every 5 minutes: no check-in 30 minutes after the shift start → the RM is
+   * told (with the staff member's phone); at 60 minutes → the family is told
+   * too (D3). Once per placement and day. Switch `no_show_alerts`.
+   */
+  @Cron('*/5 * * * *')
+  async checkNoShows() {
+    if (!(await this.appConfig.all()).features.no_show_alerts) return { rm: 0, family: 0 };
+    const today = istNow().date;
+    let rm = 0;
+    let family = 0;
+    for (const { placement: p, lateMin } of await this.noShows({ withStartOnly: true })) {
+      if (lateMin === null || lateMin < NO_SHOW_RM_MIN) continue;
+      const client = (await this.clientsById([p.clientId])).get(p.clientId);
+      const payload = { placement_id: p.id, staff_id: p.staffId, date: today, shift_start: p.shiftStart, staff_phone: p.staff.mobile };
+      if (!(await this.alerted('STAFF_NO_SHOW_RM', p.id, today))) {
+        await this.notify(
+          [p.rmId ?? p.staff.assignedRmId],
+          `${p.staff.fullName} has not checked in`,
+          `${p.staff.fullName} has not checked in at ${client?.customerName ?? 'the client'} (shift from ${p.shiftStart}, ${lateText(lateMin)} late). Call ${p.staff.mobile}.`,
+          'STAFF_NO_SHOW_RM',
+          payload,
+        );
+        rm++;
+      }
+      if (lateMin >= NO_SHOW_FAMILY_MIN && client?.userId && !(await this.alerted('STAFF_NO_SHOW_FAMILY', p.id, today))) {
+        await this.notify(
+          [client.userId],
+          `${firstName(p.staff.fullName)} has not arrived yet`,
+          `${firstName(p.staff.fullName)} has not checked in for the ${p.shiftStart} shift. Your Relationship Manager has been told and will contact you.`,
+          'STAFF_NO_SHOW_FAMILY',
+          payload,
+        );
+        family++;
+      }
+    }
+    if (rm || family) this.logger.log(`[NO_SHOW] alerts: ${rm} to RMs, ${family} to families`);
+    return { rm, family };
+  }
+
+  /**
+   * 23:50 IST: a placement with no check-in all day, no leave and no office
+   * entry is marked absent (source SYSTEM) (D3). Switch `no_show_alerts`.
+   */
+  @Cron('50 23 * * *', { timeZone: 'Asia/Kolkata' })
+  async markNoShowAbsent() {
+    if (!(await this.appConfig.all()).features.no_show_alerts) return 0;
+    const day = dbDate(istNow().date);
+    let marked = 0;
+    for (const { placement: p } of await this.noShows({ withStartOnly: false })) {
+      const r = await this.prisma.staffDailyAttendance.createMany({
+        data: [{
+          staffId: p.staffId, placementId: p.id, branchId: p.branchId, attendanceDate: day, status: 'ABSENT',
+          markedBy: p.rmId ?? p.staff.assignedRmId ?? p.staffId, source: 'SYSTEM', clientStatus: 'NOT_REQUIRED',
+          notes: 'No check-in all day (marked by the system)',
+        }],
+        skipDuplicates: true,
+      });
+      marked += r.count;
+    }
+    if (marked) this.logger.log(`[NO_SHOW] marked ${marked} day(s) absent`);
+    return marked;
+  }
+
+  /** The RM's "not checked in" list: today, past the shift start, with the phone to call. */
+  async noShowsForOffice(user: AuthUser) {
+    const scope = user.role === 'RM' ? { rmId: user.id } : user.role === 'BM' && user.branchId ? { branchId: user.branchId } : {};
+    const rows = (await this.noShows({ withStartOnly: true, ...scope })).filter((r) => (r.lateMin ?? 0) >= 0);
+    const clients = await this.clientsById(rows.map((r) => r.placement.clientId));
+    return {
+      date: istNow().date,
+      items: rows
+        .sort((a, b) => (b.lateMin ?? 0) - (a.lateMin ?? 0))
+        .map(({ placement: p, lateMin }) => ({
+          placement_id: p.id,
+          staff_id: p.staffId,
+          staff_name: p.staff.fullName,
+          staff_phone: p.staff.mobile,
+          client_name: clients.get(p.clientId)?.customerName ?? null,
+          shift_start: p.shiftStart,
+          late_min: lateMin,
+          late_text: lateText(lateMin ?? 0),
+        })),
+    };
+  }
+
   // ── staff app ─────────────────────────────────────────────────────────────
 
   /** Where the staff member can check in today — for the app's picker. */
@@ -540,6 +713,10 @@ export class TrackingService {
     // A caretaker's check-in opens today's patient check-in photo task (C4) —
     // once a day: a second visit does not ask for the patient photo again.
     const secondVisit = visitsOf(shift).length > 1;
+    // Care that was over before this first check-in of the day is not counted against them (WP2.6).
+    if (!already && !secondVisit) {
+      await this.care.excuseBeforeCheckIn(placement.id, shift.checkInAt ?? now).catch((e) => this.logger.warn(`excuse before check-in: ${e.message}`));
+    }
     const patientTask = already || secondVisit ? null : await this.care.onCheckIn(placement.id).catch((e) => {
       this.logger.warn(`patient check-in task: ${e.message}`);
       return null;

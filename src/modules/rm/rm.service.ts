@@ -766,6 +766,11 @@ export class RmService {
     });
   }
 
+  /** Today's no-shows in the caller's scope (QA WP2.5). */
+  noShows(user: AuthUser) {
+    return this.tracking.noShowsForOffice(user);
+  }
+
   async reviewShift(
     user: AuthUser,
     id: string,

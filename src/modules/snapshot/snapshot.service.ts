@@ -56,6 +56,9 @@ const minutesOf = (hhmm: string) => {
 };
 /** HH:MM (IST) of an instant. */
 const istHhmm = (d: Date) => new Date(d.getTime() + 330 * 60_000).toISOString().slice(11, 16);
+const istDay = (d: Date) => new Date(d.getTime() + 330 * 60_000).toISOString().slice(0, 10);
+/** "1 h 05 m", never "517 min" (QA R44, L24). */
+export const lateText = (min: number) => (min < 60 ? `${min} min` : `${Math.floor(min / 60)} h ${String(min % 60).padStart(2, '0')} m`);
 const dateStr = (d: Date | null | undefined) => (d ? d.toISOString().slice(0, 10) : null);
 const firstName = (n: string | null | undefined) => (n ?? '').trim().split(/\s+/)[0] || null;
 
@@ -200,6 +203,7 @@ export class SnapshotService {
         check_in: f.checkIn,
         check_out: f.checkOut,
         late_by_min: f.lateBy,
+        late_text: f.lateBy ? lateText(f.lateBy) : null,
         far: f.far,
         distance_m: f.distanceM,
         care: f.care
@@ -394,6 +398,7 @@ export class SnapshotService {
             check_in: f.checkIn,
             check_out: f.checkOut,
             late_by_min: f.lateBy,
+            late_text: f.lateBy ? lateText(f.lateBy) : null,
             work: f.care ? { done: f.care.done, total: f.care.total, missed: f.care.missed, next: f.care.next } : null,
             meals: f.cook ? { planned: f.cook.planned, logged: f.cook.logged, due: f.cook.due, not_logged: f.cook.missingDue } : null,
             report_filled: f.reportFilled,
@@ -439,7 +444,7 @@ export class SnapshotService {
         parts.push(`${name} checked in at ${f.checkIn}`);
         break;
       case 'LATE':
-        parts.push(`${name} checked in at ${f.checkIn} (${f.lateBy} min late)`);
+        parts.push(`${name} checked in at ${f.checkIn} (${lateText(f.lateBy ?? 0)} late)`);
         break;
       case 'NOT_STARTED':
         parts.push(f.placement.shiftStart ? `${name} is due at ${f.placement.shiftStart}` : `${name} has not checked in yet`);
@@ -580,14 +585,17 @@ export class SnapshotService {
       const startMin = p.shiftStart ? minutesOf(p.shiftStart) : null;
       let attendance: Attendance;
       let lateBy: number | null = null;
-      if (shift?.checkInAt) {
+      if (shift?.checkInAt && istDay(shift.checkInAt) < date) {
+        // A stay that began on an earlier day (live-in, night shift): on duty, never "late" today.
+        attendance = 'CHECKED_IN';
+      } else if (shift?.checkInAt) {
         const inMin = minutesOf(istHhmm(shift.checkInAt));
         if (startMin !== null) {
           lateBy = Math.max(0, inMin - startMin);
           attendance = lateBy > LATE_AFTER_MIN ? 'LATE' : 'ON_TIME';
           if (attendance === 'LATE') {
             amber = true;
-            flags.push(`Checked in ${lateBy} min late`);
+            flags.push(`Checked in ${lateText(lateBy)} late`);
           } else lateBy = null;
         } else attendance = 'CHECKED_IN';
       } else if (mark?.status === 'LEAVE') {

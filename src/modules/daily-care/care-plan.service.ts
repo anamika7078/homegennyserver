@@ -610,11 +610,60 @@ export class CarePlanService {
   }
 
   /** Creates the plan's tasks for `date` if they don't exist yet. Idempotent. */
+  /**
+   * When care at this placement starts (QA R27, WP2.6): its start day at the
+   * shift start, or the moment it was created when that is later. Nothing
+   * before it is ever due.
+   */
+  async careStartOf(placementId: string): Promise<number> {
+    const p = await this.prisma.placement.findUnique({ where: { id: placementId }, select: { trialStartDate: true, shiftStart: true, createdAt: true } });
+    if (!p) return 0;
+    const day = p.trialStartDate ? dateStr(p.trialStartDate) : new Date(p.createdAt.getTime() + 330 * 60_000).toISOString().slice(0, 10);
+    const hhmm = p.shiftStart && /^\d{2}:\d{2}$/.test(p.shiftStart) ? p.shiftStart : '00:00';
+    return Math.max(istInstant(day, hhmm).getTime(), p.createdAt.getTime());
+  }
+
+  /**
+   * Tasks that were never the staff member's to do — over before the
+   * placement started, or before their first check-in of the day — are taken
+   * off the count: SKIPPED with the reason, and an Exception (out of the
+   * score). Only tasks with nothing recorded on them. QA R27, WP2.6.
+   */
+  private async notCounted(where: Prisma.Sql, reason: string) {
+    const rows = await this.prisma.$queryRaw<{ id: string; placement_id: string }[]>`
+      UPDATE care_tasks t
+         SET status = 'SKIPPED', skip_reason = ${reason}, review_status = 'EXCEPTION',
+             review_note = ${`Not counted: ${reason.toLowerCase()}`}, reviewed_at = NOW(), updated_at = NOW(),
+             flags = COALESCE((SELECT jsonb_agg(f) FROM jsonb_array_elements(COALESCE(t.flags, '[]'::jsonb)) f WHERE f <> '"MISSED"'::jsonb), '[]'::jsonb)
+       WHERE t.status IN ('PENDING', 'MISSED') AND t.done_at IS NULL
+         AND NOT EXISTS (SELECT 1 FROM care_files f WHERE f.task_id = t.id)
+         ${where}
+       RETURNING t.id, t.placement_id`;
+    await this.events.logMany(rows.map((r) => ({
+      taskId: r.id, placementId: r.placement_id, event: 'REVIEWED' as const, actorRole: 'SYSTEM',
+      payload: { action: 'NOT_COUNTED', reason },
+    })));
+    return rows.length;
+  }
+
+  /** The staff member's first check-in of the day: what was over before it is not theirs (WP2.6). */
+  async excuseBeforeCheckIn(placementId: string, checkInAt: Date) {
+    const today = istNow().date;
+    return this.notCounted(
+      Prisma.sql`AND t.placement_id = ${placementId}::uuid AND t.task_date = ${dbDate(today)}::date AND t.window_end IS NOT NULL AND t.window_end < ${checkInAt}`,
+      `Before the first check-in (${new Date(checkInAt.getTime() + 330 * 60_000).toISOString().slice(11, 16)})`,
+    );
+  }
+
   private async ensureTasks(plan: CarePlan, date: string) {
     // Meals and night checks whose window already closed are not created: a
     // plan written at noon (or the deploy) must not raise missed alerts for 02:00.
+    // Nothing that is over before the placement starts is created (WP2.6).
     const now = Date.now();
-    const rows = (await this.rowsFor(plan, date)).filter((r) => !['MEAL', 'NIGHT_CHECK'].includes(r.sourceType) || r.windowEnd.getTime() > now);
+    const careStart = await this.careStartOf(plan.placementId);
+    const rows = (await this.rowsFor(plan, date)).filter(
+      (r) => r.windowEnd.getTime() > careStart && (!['MEAL', 'NIGHT_CHECK'].includes(r.sourceType) || r.windowEnd.getTime() > now),
+    );
     if (!rows.length) return;
     const made = await this.prisma.careTask.createManyAndReturn({ data: rows, skipDuplicates: true, select: { id: true, sourceType: true, scheduledTime: true } });
     await this.events.logMany(made.map((t) => ({
@@ -661,6 +710,19 @@ export class CarePlanService {
   private async markMissed(placementId?: string) {
     const graceMin = await this.settings.get('missed_after_min');
     const where = placementId ? Prisma.sql`AND placement_id = ${placementId}::uuid` : Prisma.empty;
+    // Over before the placement started: never due, so never missed (WP2.6).
+    await this.notCounted(
+      Prisma.sql`${placementId ? Prisma.sql`AND t.placement_id = ${placementId}::uuid` : Prisma.empty}
+        AND EXISTS (
+          SELECT 1 FROM placements p
+           WHERE p.id = t.placement_id
+             AND COALESCE(t.window_end, ((t.task_date + t.scheduled_time::time) AT TIME ZONE 'Asia/Kolkata') + interval '60 minutes')
+                 <= GREATEST(
+                      ((COALESCE(p.trial_start_date, (p.created_at AT TIME ZONE 'Asia/Kolkata')::date)
+                        + (CASE WHEN p.shift_start ~ '^[0-9]{2}:[0-9]{2}$' THEN p.shift_start ELSE '00:00' END)::time) AT TIME ZONE 'Asia/Kolkata'),
+                      p.created_at))`,
+      'Before the placement started',
+    ).catch((e) => this.logger.warn(`not-counted (placement start) failed: ${(e as Error).message}`));
     const missed = await this.prisma.$queryRaw<{ id: string; placement_id: string; scheduled_time: string; source_type: string }[]>`
       UPDATE care_tasks
          SET status = 'MISSED',
@@ -796,6 +858,7 @@ export class CarePlanService {
     const filesOf = (id: string) => proofFiles.filter((f) => f.taskId === id);
     const count = (st: string) => tasks.filter((t) => t.status === st).length;
     const due = tasks.filter((t) => t.status !== 'PENDING').length;
+    const dueCounted = tasks.filter((t) => t.status !== 'PENDING' && t.reviewStatus !== 'EXCEPTION').length;
     return {
       placement_id: placementId,
       date: d,
@@ -805,9 +868,11 @@ export class CarePlanService {
         done: count('DONE'),
         pending: count('PENDING'),
         missed: count('MISSED'),
-        skipped: count('SKIPPED'),
+        // Not the staff member's to do (before the placement or the day's first check-in): shown apart, never as missed (WP2.6).
+        skipped: tasks.filter((t) => t.status === 'SKIPPED' && t.reviewStatus !== 'EXCEPTION').length,
+        not_counted: tasks.filter((t) => t.reviewStatus === 'EXCEPTION').length,
         out_of_range: tasks.filter((t) => t.outOfRange).length,
-        adherence_pct: due ? Math.round((count('DONE') / due) * 100) : null,
+        adherence_pct: dueCounted ? Math.round((count('DONE') / dueCounted) * 100) : null,
       },
       tasks: tasks.map((t) => {
         const dto = this.taskDto(t, t.planId ? plans.get(t.planId) : null, { rules, files: filesOf(t.id) });
@@ -841,13 +906,14 @@ export class CarePlanService {
       medication_adherence_pct: meds.length ? Math.round((meds.filter((t) => t.status === 'DONE').length / meds.length) * 100) : null,
       missed_doses: meds.filter((t) => t.status === 'MISSED').length,
       days: [...days.entries()].map(([date, ts]) => {
-        const due = ts.filter((t) => t.status !== 'PENDING');
+        const due = ts.filter((t) => t.status !== 'PENDING' && t.reviewStatus !== 'EXCEPTION');
         return {
           date,
           total: ts.length,
           done: ts.filter((t) => t.status === 'DONE').length,
           missed: ts.filter((t) => t.status === 'MISSED').length,
-          skipped: ts.filter((t) => t.status === 'SKIPPED').length,
+          skipped: ts.filter((t) => t.status === 'SKIPPED' && t.reviewStatus !== 'EXCEPTION').length,
+          not_counted: ts.filter((t) => t.reviewStatus === 'EXCEPTION').length,
           adherence_pct: due.length ? Math.round((due.filter((t) => t.status === 'DONE').length / due.length) * 100) : null,
         };
       }),

@@ -12,6 +12,7 @@ import { Roles, UserRole } from '../auth/decorators/roles.decorator';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { IncidentsService, MAX_COMPLAINT_PHOTOS, MAX_COMPLAINT_PHOTO_BYTES } from '../incidents/incidents.service';
+import { AttendanceApprovalService } from '../attendance-approval/attendance-approval.service';
 import { TrackingService } from '../tracking/tracking.service';
 import { sendStoredFile } from '../../common/storage/send-file.util';
 import { FinanceInvoiceService } from '../finance/invoice/invoice.service';
@@ -46,6 +47,7 @@ export class ClientMobileController {
     private readonly financeInvoices: FinanceInvoiceService,
     private readonly tracking: TrackingService,
     private readonly customers: FinanceCustomerService,
+    private readonly attendanceApproval: AttendanceApprovalService,
   ) {}
 
   private async resolveCustomer(userId: string) {
@@ -307,7 +309,9 @@ export class ClientMobileController {
   @ApiOperation({
     summary: 'Dispute an attendance log',
     description:
-      'Files a real Incident (type ATTENDANCE_FRAUD) against the deployed staff — same table RM/BM review. ' +
+      'About a day (date, default today): a closed day still waiting on you becomes a dispute in the RM\'s ' +
+      'attendance queue (kind LATE | LEFT_EARLY | ABSENT | WRONG_TIME | OTHER, guessed from the message when not sent); ' +
+      'a day still running goes to the RM as a note. With no staff-app day it files a CLIENT_COMPLAINT incident. ' +
       'staff_id is optional — defaults to the staff on your current active placement. title defaults to a ' +
       'generic label if omitted, so this also matches the app\'s simpler "raise an issue with a message" shape.',
   })
@@ -327,6 +331,14 @@ export class ClientMobileController {
     const customer = await this.resolveCustomer(req.user.id);
     if (!customer) throw new BadRequestException('No customer account linked to this login');
 
+    // About a day of attendance: a dispute in the RM's attendance queue, not
+    // an "Attendance fraud" incident (QA R22, WP2.7).
+    const message = String(body.message ?? body.description ?? '').trim();
+    const viaDay = await this.attendanceApproval.reportIssue(req.user, {
+      kind: body.kind, message, date: body.date, staff_id: body.staff_id,
+    });
+    if (viaDay) return { success: true, ticketId: viaDay.day.id, kind: viaDay.kind, message: viaDay.message };
+
     const placement = await this.resolveActivePlacement(customer.id);
     const staffId = body.staff_id ?? placement?.staffId;
     if (!staffId) throw new BadRequestException('No active placement to raise an attendance issue against');
@@ -334,7 +346,8 @@ export class ClientMobileController {
     const incident = await this.incidents.fileByClient(
       {
         staffId,
-        type: 'ATTENDANCE_FRAUD',
+        // No staff-app day to attach it to: an ordinary complaint for the RM.
+        type: 'CLIENT_COMPLAINT',
         title: body.title ?? 'Attendance dispute',
         description: body.description ?? body.message,
       },

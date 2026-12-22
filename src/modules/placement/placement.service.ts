@@ -12,6 +12,7 @@ import {
   activeChanges, changedFields, currentRates, firstUnbilledDay, rateOn,
 } from '../../common/finance/rate-history';
 import { isoDate } from '../../common/finance/period.util';
+import { addDays as addIstDays, dbDate, istNow } from '../daily-care/care-access.service';
 
 // Spec (HomeGenny_StageDescriptions, S5 Trial Period): Maid/UC/DR = 7-day
 // trial, SC = 14-day trial. create() used to default every series to 14 days
@@ -447,7 +448,13 @@ export class PlacementService {
     if (staffRequestId) {
       const sr = await this.staffRequests.assertPlacementFits(staffRequestId, staffId, clientId);
       const visitDate = sr.startDate ? sr.startDate.toISOString().slice(0, 10) : undefined;
+      // A regular booking starts on its own date (QA R44, WP2.6), not on the
+      // day the RM happened to create the placement; a date already past
+      // starts today (India time).
+      const today = istNow().date;
+      const bookedStart = sr.visitType !== 'ONE_TIME' && visitDate ? (visitDate > today ? visitDate : today) : undefined;
       data = {
+        ...(bookedStart ? { trial_start_date: bookedStart } : {}),
         placement_type: sr.placementType,
         shift_hours: Number(sr.shiftHours),
         // The booking's start time is when the shift starts — what "late" is measured from.
@@ -550,6 +557,9 @@ export class PlacementService {
     const status = directConfirm ? PlacementStatus.CONFIRMED : PlacementStatus.TRIAL;
 
     const trialDays = (staff.series && TRIAL_DAYS_BY_SERIES[staff.series]) || DEFAULT_TRIAL_DAYS;
+    const startRaw = data.trial_start_date ? String(data.trial_start_date).slice(0, 10) : istNow().date;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startRaw)) throw new BadRequestException('trial_start_date must be a date (YYYY-MM-DD).');
+    const startDay = dbDate(startRaw);
 
     const row = await this.prisma.placement.create({
       data: {
@@ -571,10 +581,10 @@ export class PlacementService {
         metadata: (staffRequestId
           ? { ...(wageTerms.metadataPatch as object), staff_request_id: staffRequestId, ...visitMeta }
           : wageTerms.metadataPatch) as Prisma.InputJsonValue,
-        trialStartDate: data.trial_start_date ? new Date(String(data.trial_start_date)) : new Date(),
-        trialEndDate: data.trial_end_date
-          ? new Date(String(data.trial_end_date))
-          : new Date(Date.now() + trialDays * 86400000),
+        // Dates are India days (a @db.Date stores UTC midnight): new Date() at
+        // 01:00 IST used to save the day before (QA R44).
+        trialStartDate: startDay,
+        trialEndDate: data.trial_end_date ? new Date(String(data.trial_end_date)) : dbDate(addIstDays(startDay.toISOString().slice(0, 10), trialDays)),
       },
     });
 

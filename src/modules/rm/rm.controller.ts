@@ -30,6 +30,12 @@ const TERMINAL_OUTCOMES = ['ENROLLED', 'CONDITIONAL', 'DEFERRED', 'DENIED', 'ABA
 export class RmController {
   constructor(private readonly rm: RmService) {}
 
+  @Get('no-shows')
+  @ApiOperation({ summary: "Today's placements past their shift start with no check-in (QA WP2.5): staff, phone, client, how late" })
+  noShows(@Req() req: { user: AuthUser }) {
+    return this.rm.noShows(req.user);
+  }
+
   @Get('dashboard')
   @ApiOperation({ summary: 'RM dashboard KPIs, funnel, and series distribution' })
   dashboard(@Req() req: { user: AuthUser }) {

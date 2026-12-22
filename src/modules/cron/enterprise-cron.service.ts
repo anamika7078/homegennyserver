@@ -499,6 +499,11 @@ export class EnterpriseCronService {
 
   @Cron('0 20 * * *') // Run daily at 8:00 PM
   async checkUnmarkedAttendance() {
+    // Replaced by TrackingService.checkNoShows (QA WP2.5): this looked at the
+    // HR employee table, not placements, and filed an "Attendance Warning"
+    // for every office employee every day into the shared HR inbox (448 by
+    // 2026-12-22). No-shows now go to the placement's RM and the family.
+    return;
     this.logger.log('[CRON] Checking unmarked attendance...');
     const today = new Date();
     const start = new Date(today.setHours(0, 0, 0, 0));
