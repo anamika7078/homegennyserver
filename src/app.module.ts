@@ -56,6 +56,8 @@ import { RealtimeModule } from './modules/realtime/realtime.module';
 import { HealthModule } from './modules/health/health.module';
 import { RmModule } from './modules/rm/rm.module';
 import { AttendanceApprovalModule } from './modules/attendance-approval/attendance-approval.module';
+import { LegalModule } from './modules/legal/legal.module';
+import { ConsentGateGuard } from './modules/legal/consent-gate.guard';
 import { MusterRollModule } from './modules/muster-roll/muster-roll.module';
 import { PayLedgerModule } from './modules/pay-ledger/pay-ledger.module';
 import { TrainingModule } from './modules/training/training.module';
@@ -181,6 +183,7 @@ function parseRedisUrl(url: string): { host: string; port: number; password?: st
     RmModule,
     // The client confirming staff-app attendance; the RM resolving disputes.
     AttendanceApprovalModule,
+    LegalModule,
     // Form XVI muster roll: built from attendance, signed by the client.
     MusterRollModule,
     PayLedgerModule,
@@ -213,6 +216,8 @@ function parseRedisUrl(url: string): { host: string; port: number; password?: st
     { provide: APP_GUARD, useClass: RolesGuard },
     // After auth: an app user who hasn't finished their profile can read but not act.
     { provide: APP_GUARD, useClass: ProfileGateGuard },
+    // Then (switch legal.consent_gate_enabled): agree to the current Terms/Privacy before acting.
+    { provide: APP_GUARD, useClass: ConsentGateGuard },
   ],
 })
 export class AppModule {}

@@ -3084,3 +3084,58 @@ model MenuTemplate {
 
   @@map("menu_templates")
 }
+
+/// Terms & Conditions / Privacy Policy, versioned. The current one is the
+/// highest version of its type. Raw-SQL table: scratch/_approval_terms_migration.js.
+model LegalDocument {
+  id          String   @id @default(uuid()) @db.Uuid
+  docType     String   @map("doc_type") @db.VarChar(20)
+  version     Int
+  title       String   @db.VarChar(200)
+  bodyMd      String   @map("body_md")
+  publishedBy String?  @map("published_by") @db.Uuid
+  publishedAt DateTime @default(now()) @map("published_at") @db.Timestamptz(6)
+
+  @@unique([docType, version])
+  @@map("legal_documents")
+}
+
+/// "I agree and continue": one row per acceptance, never updated.
+model UserConsent {
+  id             String   @id @default(uuid()) @db.Uuid
+  userId         String   @map("user_id") @db.Uuid
+  docType        String   @map("doc_type") @db.VarChar(20)
+  version        Int
+  context        String   @db.VarChar(20)
+  staffRequestId String?  @map("staff_request_id") @db.Uuid
+  ip             String?  @db.VarChar(64)
+  userAgent      String?  @map("user_agent") @db.VarChar(300)
+  acceptedAt     DateTime @default(now()) @map("accepted_at") @db.Timestamptz(6)
+
+  @@index([userId, docType])
+  @@map("user_consents")
+}
+
+/// The client's approval of a staff member's week (Mon–Sun) or month of
+/// attendance; the monthly one releases the invoice. days_hash is the
+/// attendance as approved: when the days change, the approval no longer holds.
+model AttendancePeriodApproval {
+  id          String   @id @default(uuid()) @db.Uuid
+  placementId String   @map("placement_id") @db.Uuid
+  clientId    String   @map("client_id") @db.Uuid
+  staffId     String   @map("staff_id") @db.Uuid
+  periodType  String   @map("period_type") @db.VarChar(10)
+  periodFrom  DateTime @map("period_from") @db.Date
+  periodTo    DateTime @map("period_to") @db.Date
+  status      String   @default("APPROVED") @db.VarChar(20)
+  via         String   @db.VarChar(20)
+  approvedBy  String?  @map("approved_by") @db.Uuid
+  approvedAt  DateTime @default(now()) @map("approved_at") @db.Timestamptz(6)
+  note        String?
+  counts      Json?
+  daysHash    String   @map("days_hash") @db.VarChar(64)
+
+  @@unique([placementId, periodType, periodFrom])
+  @@index([clientId, periodType, periodFrom])
+  @@map("attendance_period_approvals")
+}

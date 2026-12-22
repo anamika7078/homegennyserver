@@ -1,4 +1,5 @@
 import { Injectable, Logger, BadRequestException, NotFoundException } from '@nestjs/common';
+import { assertPeriodApproved } from '../../../common/finance/period-approval';
 import { DataSource } from 'typeorm';
 import { round2 } from '../../../common/finance/statutory-calc.util';
 import { computeGst, formatInvoiceNumber } from '../../../common/finance/gst.util';
@@ -456,6 +457,9 @@ export class ConsolidatedInvoiceService {
     const period: Period = { from, to };
 
     await this.assertNoRateReview(customerId);
+    // The client (or the RM for them) approves the month — or, on weekly and
+    // fortnightly cycles, every week — before it is billed.
+    await assertPeriodApproved(this.dataSource, customerId, from, to);
     const payrollSkipped = await this.runClientPayroll(customerId, month, year, to);
     await this.assertNoStraddle(customerId, month, year, to);
 
@@ -653,6 +657,7 @@ export class ConsolidatedInvoiceService {
   ) {
     const period: Period = { from: inv.period_from, to: inv.period_to };
     await this.assertNoRateReview(customerId);
+    await assertPeriodApproved(this.dataSource, customerId, period.from, period.to);
     const payrollSkipped = await this.runClientPayroll(customerId, month, year, period.to);
     await this.assertNoStraddle(customerId, month, year, period.to);
 

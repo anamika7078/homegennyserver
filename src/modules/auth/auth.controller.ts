@@ -7,6 +7,7 @@ import { RegisterCustomerDto } from './dto/register-customer.dto';
 import { RegisterStaffDto } from './dto/register-staff.dto';
 import { Public } from './decorators/public.decorator';
 import { AnyAuthenticatedRole } from './decorators/roles.decorator';
+import { LegalService } from '../legal/legal.service';
 
 /** 5 attempts/min per IP on public, unauthenticated auth endpoints (register/login) */
 const AUTH_THROTTLE = { default: { limit: 5, ttl: 60_000 } };
@@ -81,7 +82,10 @@ const TAG_MOBILE_ONLY = ['Mobile App Auth APIs'];
 
 @Controller({ path: 'auth', version: '1' })
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(
+    private readonly authService: AuthService,
+    private readonly legal: LegalService,
+  ) {}
 
   private clientMeta(req: { ip?: string; headers?: Record<string, string | string[] | undefined> }) {
     return {
@@ -202,11 +206,15 @@ export class AuthController {
   @ApiResponse({ status: 400, description: 'Expired OTP, or a new number sent without role.' })
   @ApiResponse({ status: 401, description: 'Incorrect OTP.' })
   @ApiResponse({ status: 403, description: 'Office account, or the number is on the restricted list.' })
-  verifyLoginOtp(
+  async verifyLoginOtp(
     @Body() body: { phone?: string; otp?: string; role?: string; full_name?: string; series?: string },
     @Req() req: { ip?: string; headers?: Record<string, string | string[] | undefined> },
   ) {
-    return this.authService.verifyLoginOtp(body ?? {}, this.clientMeta(req));
+    const res = await this.authService.verifyLoginOtp(body ?? {}, this.clientMeta(req));
+    // What the app must show "I agree and continue" for (empty = nothing).
+    const u = (res as { user?: { id?: string; role?: string } }).user;
+    const consent_required = u?.id ? await this.legal.requiredFor(u.id, String(u.role ?? '').toUpperCase()) : [];
+    return { ...res, consent_required };
   }
 
   @Post('login')

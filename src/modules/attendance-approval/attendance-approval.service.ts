@@ -336,10 +336,11 @@ export class AttendanceApprovalService {
   }
 
   /**
-   * 9 pm IST: one note per client who confirms in the app, listing today's
-   * days waiting on them — not a notification per check-in.
+   * One note per client who confirms in the app, listing today's days waiting
+   * on them. No longer scheduled (2026-12-22): the client now approves a week
+   * and a month card instead (period-approval.service.ts morningNotes). Kept
+   * for Admin's manual run.
    */
-  @Cron('0 21 * * *', { timeZone: 'Asia/Kolkata' })
   async remindClients() {
     const today = new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
     const rows = await this.sql<(DayRow & { client_user: string | null })[]>(
