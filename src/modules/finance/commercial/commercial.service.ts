@@ -70,7 +70,7 @@ export class CommercialService {
         hra: 0,
         skilled_allowance: 0,
         additional_hours_pct: 50,
-        employer_pf_pct: 13,
+        employer_pf_pct: 12, // D7: 12% employer PF everywhere
         employer_pf_max: 15000,
         employee_pf_pct: 12,
         employer_esic_pct: 3.25,
@@ -183,7 +183,7 @@ export class CommercialService {
     const is12HourShift = Number(workingHours) >= 12;
     const additionalHoursPct = is12HourShift ? (Number(config.additional_hours_pct) || 50) : 0;
 
-    const employerPfPct = Number(config.employer_pf_pct) || 13;
+    const employerPfPct = Number(config.employer_pf_pct) || 12; // D7
     const employerPfMax = Number(config.employer_pf_max) || 15000;
     const employeePfPct = Number(config.employee_pf_pct) || 12;
     const employerEsicPct = Number(config.employer_esic_pct) || 3.25;
@@ -859,7 +859,17 @@ export class CommercialService {
        ORDER BY effective_date ASC LIMIT 10`
     );
 
+    // The dashboard's counts come from the same tables its pages list (WP3.7):
+    // "rate cards" used to count active wage configs instead.
+    const [counts] = await this.dataSource.query(
+      `SELECT (SELECT COUNT(*) FROM finance_rate_cards)::int AS rate_cards,
+              (SELECT COUNT(*) FROM finance_commercial_calculations)::int AS calculations,
+              (SELECT COUNT(*) FROM finance_commercial_calculations WHERE status LIKE 'PENDING%')::int AS pending_approvals`,
+    );
     return {
+      rate_card_count: counts?.rate_cards ?? 0,
+      calculation_count: counts?.calculations ?? 0,
+      pending_approval_count: counts?.pending_approvals ?? 0,
       revenue: summary[0].total_revenue,
       grand_total: summary[0].total_grand_total,
       resources: summary[0].total_resources,

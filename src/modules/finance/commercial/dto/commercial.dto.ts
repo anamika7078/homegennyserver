@@ -62,16 +62,53 @@ export class WageConfigDto {
   @IsOptional() @IsString() gst_type?: string; // 'intra_state' | 'inter_state'
 }
 
+/**
+ * One staff line of a calculation (QA R39, WP3.7). The calculator screen
+ * sends the wage terms it shows, so they are part of the contract: before,
+ * they were rejected as "should not exist" and nothing could be saved.
+ */
 export class CalculationItemDto {
   @IsString() category: string;
   @IsNumber() no_of_resources: number;
   @IsNumber() working_hours: number;
   @IsString() shift_type: string;
   @IsOptional() @IsString() wage_config_id?: string;
+  @IsOptional() @IsNumber() basic_wage?: number;
+  @IsOptional() @IsNumber() basic?: number;
+  @IsOptional() @IsNumber() da?: number;
+  @IsOptional() @IsNumber() hra?: number;
+  @IsOptional() @IsNumber() skilled_allowance?: number;
+  @IsOptional() @IsNumber() additional_hours_pct?: number;
+  @IsOptional() @IsNumber() employer_pf_pct?: number;
+  @IsOptional() @IsNumber() employer_pf_max?: number;
+  @IsOptional() @IsNumber() employee_pf_pct?: number;
+  @IsOptional() @IsNumber() employer_esic_pct?: number;
+  @IsOptional() @IsNumber() employee_esic_pct?: number;
+  @IsOptional() @IsNumber() bonus_pct?: number;
+  @IsOptional() @IsNumber() leave_days?: number;
+  @IsOptional() @IsNumber() lwf_amount?: number;
+  @IsOptional() @IsNumber() lwf_max?: number;
+  @IsOptional() @IsNumber() uniform_allowance?: number;
+  @IsOptional() @IsNumber() relieving_pct?: number;
+  @IsOptional() @IsNumber() management_pct?: number;
+  @IsOptional() @IsNumber() professional_tax?: number;
+  @IsOptional() @IsNumber() gst_pct?: number;
+  @IsOptional() @IsBoolean() pf_applicable?: boolean;
+  @IsOptional() @IsBoolean() esic_applicable?: boolean;
+  @IsOptional() @IsBoolean() bonus_applicable?: boolean;
+  @IsOptional() @IsString() bonus_frequency?: string;
+  @IsOptional() @IsBoolean() lwf_applicable?: boolean;
+  @IsOptional() @IsBoolean() uniform_applicable?: boolean;
+  @IsOptional() @IsBoolean() relieving_applicable?: boolean;
+  @IsOptional() @IsBoolean() nfh_applicable?: boolean;
+  @IsOptional() @IsBoolean() gst_applicable?: boolean;
+  @IsOptional() @IsString() gst_type?: string;
 }
 
 export class CreateCalculationDto {
   @IsString() customer_id: string;
+  /** Shown on the screen; the customer's own unit code is what is stored. */
+  @IsOptional() @IsString() unit_code?: string;
   @IsOptional() @IsString() branch_id?: string;
   @IsOptional() @IsString() branch_name?: string;
   @IsString() state: string;
