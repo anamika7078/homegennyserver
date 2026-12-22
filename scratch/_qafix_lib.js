@@ -6,11 +6,11 @@ const BASE = process.env.QA_BASE || 'http://localhost:3101/api/v1';
 const STATE = path.join(__dirname, '_qafix_state.json');
 const OTP = '123456';
 
-async function req(method, p, { token, body } = {}) {
+async function req(method, p, { token, body, headers } = {}) {
   for (let attempt = 0; ; attempt++) {
     const res = await fetch(BASE + p, {
       method,
-      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(headers || {}) },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
     if (res.status === 429 && attempt < 8) { console.log('  (rate limited, waiting 15s)'); await new Promise((r) => setTimeout(r, 15000)); continue; }

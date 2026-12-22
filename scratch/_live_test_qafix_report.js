@@ -18,6 +18,7 @@ const istDate = (addDays = 0) => new Date(Date.now() + 5.5 * 3600e3 + addDays * 
 const QA = {
   emuFamily: '9600000101', // QA Emu Family (Geeta's family)
   hourlyFamily: '9600000601', // QA Hourly family
+  rm: '9800000002', // RM Pooja (office, website only)
 };
 
 const results = [];
@@ -111,6 +112,42 @@ const msgOf = (r) => {
   await check('R42', 'WP1.12', 'Account deletion request route exists', async () => {
     const r = await req('GET', '/me/account-deletion', { token: hourly });
     return { pass: r.status === 200, note: `${r.status}` };
+  });
+
+  await check('R42', 'WP1.12', 'Family can ask for deletion and withdraw it again', async () => {
+    const a = await req('POST', '/me/account-deletion', { token: hourly, body: { reason: 'QA-fix suite R42 (withdrawn at once)' } });
+    const again = await req('POST', '/me/account-deletion', { token: hourly, body: {} });
+    const c = await req('DELETE', '/me/account-deletion', { token: hourly });
+    const same = a.body?.request?.id && a.body.request.id === again.body?.request?.id;
+    const pass = a.status === 201 && a.body?.request?.status === 'PENDING' && same && c.status === 200 && c.body?.request?.status === 'CANCELLED';
+    return { pass, note: `ask ${a.status} ${a.body?.request?.status}, again same=${!!same}, withdraw ${c.status} ${c.body?.request?.status}` };
+  }, { writes: true });
+
+  await check('R42', 'WP1.12', 'Website deletion form needs a valid OTP', async () => {
+    const r = await req('POST', '/account-deletion/request', { body: { phone: QA.hourlyFamily, otp: '000000' } });
+    return { pass: r.status === 400 || r.status === 401, note: `${r.status} "${msgOf(r)}"` };
+  });
+
+  await check('R12', 'WP1.10', 'Office login from the app is refused with a website message', async () => {
+    const r = await req('POST', '/auth/login', { body: { phone: QA.rm, password: 'hg' }, headers: { 'X-HG-Client': 'mobile-app' } });
+    const m = msgOf(r);
+    return { pass: r.status === 403 && /website/i.test(m), note: `${r.status} "${m}"` };
+  });
+
+  await check('R12', 'WP1.10', 'Office login on the website still works', async () => {
+    const r = await req('POST', '/auth/login', { body: { phone: QA.rm, password: 'hg' } });
+    return { pass: r.status === 201 && !!(r.body?.access_token || r.body?.accessToken), note: `${r.status}` };
+  });
+
+  await check('R9', 'WP1.7', 'Agreements list accepts staff_id', async () => {
+    const rm = (await req('POST', '/auth/login', { body: { phone: QA.rm, password: 'hg' } })).body?.access_token;
+    const all = await req('GET', '/agreements', { token: rm });
+    const rows = Array.isArray(all.body) ? all.body : [];
+    const sid = rows.find((x) => x.staff_id)?.staff_id;
+    if (!sid) return { pass: false, note: `no agreement to filter on (${all.status}, ${rows.length} rows)` };
+    const one = await req('GET', `/agreements?staff_id=${sid}`, { token: rm });
+    const got = Array.isArray(one.body) ? one.body : [];
+    return { pass: one.status === 200 && got.length > 0 && got.every((x) => x.staff_id === sid) && got.length <= rows.length, note: `${rows.length} in branch, ${got.length} for one staff` };
   });
 
   // ---------- P3 ----------
