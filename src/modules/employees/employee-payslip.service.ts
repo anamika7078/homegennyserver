@@ -78,6 +78,18 @@ function daysAtBusiestHouse(rows: { placementId: string | null; shiftDays: numbe
   return Math.max(0, ...perHouse.values());
 }
 
+/**
+ * The slip's status as the payroll records it (QA R19, WP3.4), not guessed
+ * from a payout date: Paid only once every share is paid out; Approved once
+ * Finance approved the invoice (the slip is released) or the row itself.
+ */
+function slipStatus(group: { status?: string | null; disbursementStatus?: string | null; releasedAt?: Date | null; disbursedAt?: Date | null }[]): string {
+  if (group.length && group.every((r) => r.disbursementStatus === 'PAID' || (r.disbursedAt && r.disbursementStatus !== 'SIMULATED'))) return 'PAID';
+  if (group.length && group.every((r) => r.releasedAt || ['APPROVED', 'LOCKED', 'PAID'].includes(String(r.status)))) return 'APPROVED';
+  return 'PENDING';
+}
+const STATUS_WORD: Record<string, string> = { PAID: 'Paid', APPROVED: 'Approved', PENDING: 'Waiting for approval' };
+
 function inr(value: number): string {
   return value.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
@@ -167,10 +179,8 @@ export class EmployeePayslipService {
         incentive: round2(group.reduce((s, r) => s + num(r.incentive), 0)),
         incentiveEsic: round2(group.reduce((s, r) => s + num(r.incentiveEsicEmployee), 0)),
         advanceRecovery: round2(group.reduce((s, r) => s + num(r.advanceRecovery), 0)),
-        // payroll_records carries no status column — disbursement is the only
-        // state it records, so derive rather than invent one. Not paid until
-        // every client's share is.
-        status: group.every((r) => r.disbursedAt) ? 'PAID' : 'PENDING',
+        // The payroll's own status (WP3.4). Not paid until every client's share is.
+        status: slipStatus(group as never),
         payslipNumber: null,
         storedPdfUrl: null,
         generatedAt: first.createdAt?.toISOString() ?? null,
@@ -375,8 +385,8 @@ export class EmployeePayslipService {
         grossSalary: round2(group.reduce((s, r) => s + Number(r.grossSalary ?? 0), 0)),
         totalDeductions: round2(deductions),
         netSalary: round2(group.reduce((s, r) => s + Number(r.netSalary ?? 0), 0)),
-        // Not paid, and not invoiced, until every client's share is.
-        status: group.every((r) => r.disbursedAt) ? 'PAID' : 'PENDING',
+        // Not paid, and not invoiced, until every client's share is (WP3.4: the payroll's own status).
+        status: slipStatus(group as never),
         // Null when payroll ran but the client's invoice could not be touched
         // — an already-sent invoice, for instance.
         invoiced: group.every((r) => Boolean(r.client_invoice_id)),
@@ -443,12 +453,20 @@ export class EmployeePayslipService {
    * HomeGenny itself and the wage has no client-side breakup to read.
    */
   private async registerContext(employee: any, slip: UnifiedPayslip) {
-    const placement = employee.staffApplicantId
-      ? await this.prisma.placement.findFirst({
-          where: { staffId: employee.staffApplicantId, status: { in: ['CONFIRMED', 'TRIAL'] } },
-          orderBy: { createdAt: 'desc' },
-        })
+    // The placement the slip was paid on (WP3.4) — its own wage terms — and
+    // only without one the staff member's current placement.
+    const firstRowId = slip.ref?.startsWith('FIELD_PAYROLL:') ? slip.ref.slice('FIELD_PAYROLL:'.length).split(',')[0] : null;
+    const paidOn = firstRowId
+      ? await this.prisma.payrollRecord.findUnique({ where: { id: firstRowId }, select: { placementId: true } }).catch(() => null)
       : null;
+    const placement = paidOn?.placementId
+      ? await this.prisma.placement.findUnique({ where: { id: paidOn.placementId } })
+      : employee.staffApplicantId
+        ? await this.prisma.placement.findFirst({
+            where: { staffId: employee.staffApplicantId, status: { in: ['CONFIRMED', 'TRIAL'] } },
+            orderBy: { createdAt: 'desc' },
+          })
+        : null;
 
     const client = placement
       ? await this.prisma.financeCustomer.findUnique({
@@ -482,7 +500,13 @@ export class EmployeePayslipService {
     // same as everywhere else it is displayed. A register needs to identify
     // the account, not reproduce it.
     const acct = bank[0]?.account_number ?? null;
+    // ESI and UAN as HR recorded them (WP3.4); the slip used to print a dash.
+    const statutory = employee.id
+      ? await this.prisma.employeeSalaryProfile.findUnique({ where: { employeeId: employee.id }, select: { esicNumber: true, uan: true } }).catch(() => null)
+      : null;
     return {
+      esiNumber: statutory?.esicNumber ?? null,
+      uan: statutory?.uan ?? null,
       register,
       unitCode: client?.unitCode ?? null,
       unitName: client?.customerName ?? null,
@@ -511,6 +535,11 @@ export class EmployeePayslipService {
       // Landscape: the register is a wide table and portrait forces the
       // component columns into an unreadable width.
       const doc = new PDFDocument({ size: 'A4', layout: 'landscape', margin: 32 });
+      // The built-in PDF fonts cannot draw an em dash or the rupee sign: they
+      // printed as boxes (QA R19). Every string on the slip goes through this.
+      const rawText = doc.text.bind(doc) as (...a: unknown[]) => PDFKit.PDFDocument;
+      (doc as unknown as { text: (...a: unknown[]) => PDFKit.PDFDocument }).text = (t: unknown, ...rest: unknown[]) =>
+        rawText(typeof t === 'string' ? t.replace(/[—–]/g, '-').replace(/₹/g, 'Rs ').replace(/·/g, '-') : t, ...rest);
       const chunks: Buffer[] = [];
       doc.on('data', (c: Buffer) => chunks.push(c));
       doc.on('end', () => resolve(Buffer.concat(chunks)));
@@ -566,24 +595,25 @@ export class EmployeePayslipService {
         doc.font('Helvetica-Bold').fontSize(7).fillColor('#000')
           .text(label, x, y, { width: labelW, lineBreak: false });
         doc.font('Helvetica').fontSize(7.5)
-          .text(value || '—', x + labelW + 2, y, { width: w - labelW - 2, lineBreak: false });
+          .text(value || '-', x + labelW + 2, y, { width: w - labelW - 2, lineBreak: false });
       };
       const col = width / 4;
       let y = doc.y;
-      pair('CODE NO :', employee.employeeId ?? '—', left, y, col);
-      pair('NAME :', employee.fullName ?? '—', left + col, y, col);
-      pair('ESI No.', '—', left + col * 2, y, col);
-      pair('PF No.', '—', left + col * 3, y, col);
+      pair('CODE NO :', employee.employeeId ?? '-', left, y, col);
+      pair('NAME :', employee.fullName ?? '-', left + col, y, col);
+      pair('ESI No.', ctx.esiNumber ?? 'Not on file', left + col * 2, y, col);
+      // The PF account is identified by the UAN; there is no separate PF number on file.
+      pair('PF / UAN', ctx.uan ?? 'Not on file', left + col * 3, y, col);
       y += 12;
-      pair('DESGN. :', employee.designation ?? '—', left, y, col);
-      pair('UNIT :', ctx.unitCode ? `${ctx.unitCode} — ${ctx.unitName}` : (ctx.unitName ?? 'HomeGenny'),
+      pair('DESGN. :', employee.designation ?? '-', left, y, col);
+      pair('UNIT :', ctx.unitCode ? `${ctx.unitCode} - ${ctx.unitName}` : (ctx.unitName ?? 'HomeGenny'),
         left + col, y, col * 2);
-      pair('UAN No.', '—', left + col * 3, y, col);
+      pair('STATUS :', STATUS_WORD[slip.status] ?? slip.status, left + col * 3, y, col);
       y += 12;
       pair('DAYS WORKED :', `${reg.daysWorked.toFixed(2)} of ${reg.daysInMonth}`, left, y, col, 66);
       pair('NFH :', reg.earned.nfh.toFixed(2), left + col, y, col * 0.5);
       pair('DOJ :', employee.joiningDate?.toISOString?.().slice(0, 10) ?? '—', left + col * 1.5, y, col * 0.8);
-      pair('A/C No.', ctx.accountMasked ?? '—', left + col * 3, y, col);
+      pair('A/C No.', ctx.accountMasked ?? 'Not on file', left + col * 3, y, col);
       doc.y = y + 14;
       rule(0.5, '#666');
 
@@ -639,7 +669,7 @@ export class EmployeePayslipService {
       rule(1.2);
 
       doc.font('Helvetica').fontSize(7).fillColor('#666')
-        .text(`Payment status: ${slip.status}`, left, doc.y, { width: width * 0.5, continued: false });
+        .text(`Status: ${STATUS_WORD[slip.status] ?? slip.status}`, left, doc.y, { width: width * 0.5, continued: false });
       doc.fontSize(7).text('SIGNATURE', left + width * 0.75, doc.y - 9,
         { width: width * 0.25, align: 'right' });
       doc.moveDown(1);
@@ -656,28 +686,12 @@ export class EmployeePayslipService {
         doc.moveDown(0.4);
       }
 
-      // Say what the register is still missing rather than printing a dash and
-      // letting it pass an inspection it would not survive.
-      const gaps: string[] = ['ESI number', 'PF number', 'UAN'];
-      if (reg.undifferentiated) {
-        gaps.push('an agreed wage breakup (the whole wage is shown as basic)');
-      }
-      doc.fontSize(6.5).fillColor('#92400e').text(
-        `Not yet on file: ${gaps.join(', ')}. Add these before this register is filed.`,
-        left, doc.y, { width },
-      );
-      // Terms the wage form carries but payroll never applied. They are named
-      // here instead of priced into the columns, because putting them there
-      // would record a payment or a deduction that did not happen.
-      if (reg.configuredNotPaid.length) {
-        doc.fontSize(6.5).fillColor('#92400e').text(
-          `On the placement's wage terms but not applied by payroll: ${reg.configuredNotPaid.join(', ')}.`,
-          left, doc.y, { width },
-        );
-      }
+      // Office notes (missing ESI/UAN, wage terms payroll did not apply) are
+      // for HR, not for the staff member's slip (QA R19, WP3.4): HR sees them
+      // on the payroll screens, not printed here.
 
       doc.moveDown(0.3).fontSize(6.5).fillColor('#999').text(
-        `Computer-generated wage register — valid without signature. Generated ${new Date().toISOString().slice(0, 10)}.`,
+        `Computer-generated wage register - valid without signature. Generated ${new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10)}.`,
         left, doc.y, { width, align: 'center' },
       );
 
