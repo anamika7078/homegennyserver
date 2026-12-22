@@ -1,7 +1,8 @@
-import { Controller, Get } from '@nestjs/common';
+import { Controller, Get, Query } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Public } from '../auth/decorators/public.decorator';
 import { SERIES_CATALOG, isSeriesActive, isStage25Enabled } from '../../common/config/active-series';
+import { gstStateNames, stateFromPincode } from '../../common/finance/gst.util';
 
 /**
  * Reference lists the web and mobile apps read instead of hardcoding them.
@@ -10,6 +11,14 @@ import { SERIES_CATALOG, isSeriesActive, isStage25Enabled } from '../../common/c
 @ApiTags('Meta')
 @Controller({ path: 'meta', version: '1' })
 export class MetaController {
+  /** States for the family's profile (QA WP3.8): the GST names invoicing reads. */
+  @Get('states')
+  @Public()
+  @ApiOperation({ summary: 'Indian states by their GST name; with ?pincode= also the state that PIN belongs to (null when not sure)' })
+  states(@Query('pincode') pincode?: string) {
+    return { states: gstStateNames(), pincode_state: pincode ? stateFromPincode(pincode) : null };
+  }
+
   @Get('series')
   @Public()
   @ApiOperation({

@@ -223,3 +223,40 @@ export function formatInvoiceNumber(prefix: string, seq: number): string {
   const clean = (prefix || 'INV').trim().replace(/\/+$/, '');
   return `${clean}/${String(seq).padStart(4, '0')}`;
 }
+
+/**
+ * The state a 6-digit Indian PIN belongs to, from its leading digits (QA
+ * R15, WP3.8) — to fill the state on a family's profile, so a household that
+ * registered in the app can be invoiced with the right GST. Only the ranges
+ * that belong to a single state are listed; anything else returns null and
+ * the family picks the state themselves.
+ */
+const PIN_PREFIX_STATE: [string, string][] = [
+  ['110', '07'], ['121', '06'], ['122', '06'], ['123', '06'], ['124', '06'], ['125', '06'], ['126', '06'], ['127', '06'],
+  ['131', '06'], ['132', '06'], ['133', '06'], ['134', '06'], ['135', '06'], ['136', '06'],
+  ['14', '03'], ['15', '03'], ['160', '04'], ['17', '02'], ['18', '01'], ['19', '01'],
+  ['20', '09'], ['21', '09'], ['22', '09'], ['23', '09'], ['241', '09'], ['242', '09'], ['243', '09'],
+  ['248', '05'], ['249', '05'], ['262', '05'], ['263', '05'], ['27', '09'], ['28', '09'],
+  ['30', '08'], ['31', '08'], ['32', '08'], ['33', '08'], ['34', '08'],
+  ['36', '24'], ['37', '24'], ['38', '24'], ['39', '24'], ['403', '30'],
+  ['40', '27'], ['41', '27'], ['42', '27'], ['43', '27'], ['44', '27'],
+  ['45', '23'], ['46', '23'], ['47', '23'], ['48', '23'], ['49', '22'],
+  ['50', '36'], ['51', '37'], ['52', '37'], ['53', '37'], ['56', '29'], ['57', '29'], ['58', '29'], ['59', '29'],
+  ['605', '34'], ['60', '33'], ['61', '33'], ['62', '33'], ['63', '33'], ['64', '33'],
+  ['67', '32'], ['68', '32'], ['69', '32'], ['70', '19'], ['71', '19'], ['72', '19'], ['73', '19'], ['74', '19'],
+  ['75', '21'], ['76', '21'], ['77', '21'], ['78', '18'], ['80', '10'], ['81', '10'], ['82', '10'], ['83', '20'], ['84', '10'], ['85', '10'],
+];
+export function stateFromPincode(pincode: string | null | undefined): string | null {
+  const pin = String(pincode ?? '').trim();
+  if (!/^\d{6}$/.test(pin)) return null;
+  let best: [string, string] | null = null;
+  for (const entry of PIN_PREFIX_STATE) {
+    if (pin.startsWith(entry[0]) && (!best || entry[0].length > best[0].length)) best = entry;
+  }
+  return best ? GST_STATE_CODES[best[1]] ?? null : null;
+}
+
+/** Every state with its GST name, for a picker. */
+export function gstStateNames(): string[] {
+  return Object.values(GST_STATE_CODES).sort((a, b) => a.localeCompare(b));
+}

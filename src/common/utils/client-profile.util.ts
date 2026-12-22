@@ -1,5 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 import { OTHER_CITY, ServiceableCity, resolveCity } from '../../modules/staff/staff-profile.rules';
+import { stateCodeOf, stateFromPincode, stateNameOf } from '../finance/gst.util';
 
 /**
  * A client profile edit, checked — shared by PATCH /client/profile (the
@@ -42,11 +43,23 @@ export function parseClientProfileBody(body: Record<string, unknown>, cities: Se
     if (!c) throw new BadRequestException(`city must be one of ${[...cities.map((x) => x.city), OTHER_CITY].join(', ')} (GET /meta/cities).`);
     city = c.city;
   }
+  // The state decides the GST on every invoice (QA R15, WP3.8): stored as its
+  // GST name, so invoicing can read it; filled from the PIN when not sent.
+  // Delhi NCR spans three states, so the city alone is never enough.
+  const stateRaw = str(body.state, 100, 'state');
+  let state: string | undefined;
+  if (stateRaw !== undefined) {
+    const name = stateNameOf(stateCodeOf(stateRaw));
+    if (!name) throw new BadRequestException(`state "${stateRaw}" is not an Indian state (GET /meta/states).`);
+    state = name;
+  } else if (pincode !== undefined) {
+    state = stateFromPincode(pincode) ?? undefined;
+  }
   return {
     name,
     address,
     city,
-    state: str(body.state, 100, 'state'),
+    state,
     pincode,
     pan_card: pan,
     gstn,
