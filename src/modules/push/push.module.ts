@@ -3,6 +3,7 @@ import { ApiBearerAuth, ApiBody, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Roles, UserRole } from '../auth/decorators/roles.decorator';
 import { AuthUser } from '../../common/guards/branch-scope.util';
 import { PushService } from './push.service';
+import { PushRelayService } from './push-relay.service';
 
 /** The app registers its FCM token after login and removes it on logout. */
 @ApiTags('Push')
@@ -29,7 +30,7 @@ export class DeviceTokenController {
 
 @Module({
   controllers: [DeviceTokenController],
-  providers: [PushService],
-  exports: [PushService],
+  providers: [PushService, PushRelayService],
+  exports: [PushService, PushRelayService],
 })
 export class PushModule {}

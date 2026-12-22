@@ -239,11 +239,14 @@ export class CareAccessService {
 
   // ── notifications (in-app) ────────────────────────────────────────────────
 
-  /** In-app notification for each user, and a phone push to their live installs. */
+  /**
+   * In-app notification for each user. The phone push follows within 15 seconds
+   * from PushRelayService, which handles every notification the same way
+   * (quiet hours for non-urgent ones, never twice).
+   */
   async notify(userIds: (string | null | undefined)[], title: string, body: string, template: string, payload: Record<string, unknown>) {
     const ids = [...new Set(userIds.filter((x): x is string => !!x))];
     if (!ids.length) return;
-    await this.push.send(ids, title, body, { template, ...payload });
     await this.prisma.notification
       .createMany({
         data: ids.map((userId) => ({
