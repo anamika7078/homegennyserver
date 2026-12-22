@@ -206,10 +206,16 @@ export class FinanceInvoiceController {
     description:
       'Records who approved it and when. The payroll rows on the invoice become payslips in the ' +
       'staff app and become payable; each staff member gets an in-app note. Until then a DRAFT ' +
-      "invoice's payroll is not visible to staff and cannot be approved or paid.",
+      "invoice's payroll is not visible to staff and cannot be approved or paid. " +
+      'Refused (409, with open_days) while staff-app days in the period are pending or disputed, ' +
+      'unless body.overrides gives { attendance_id, reason (5+ chars) } for every one of them (QA WP3.1).',
   })
-  approve(@Param('id') id: string, @Req() req: { user?: { id?: string } }) {
-    return this.service.approveInvoice(id, req.user?.id);
+  approve(
+    @Param('id') id: string,
+    @Req() req: { user?: { id?: string } },
+    @Body() body: { overrides?: { attendance_id?: string; reason?: string }[] },
+  ) {
+    return this.service.approveInvoice(id, req.user?.id, body ?? {});
   }
 
   @Post(':id/send')

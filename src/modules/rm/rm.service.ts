@@ -766,6 +766,12 @@ export class RmService {
     });
   }
 
+  /** The day-end absent job for one finished day (QA WP2.5). */
+  async closeNoShowDay(date?: string) {
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new BadRequestException('date (YYYY-MM-DD) is required.');
+    return { date, marked: await this.tracking.markNoShowAbsent(date) };
+  }
+
   /** Today's no-shows in the caller's scope (QA WP2.5). */
   noShows(user: AuthUser) {
     return this.tracking.noShowsForOffice(user);

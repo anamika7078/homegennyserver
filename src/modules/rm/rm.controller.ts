@@ -30,6 +30,13 @@ const TERMINAL_OUTCOMES = ['ENROLLED', 'CONDITIONAL', 'DEFERRED', 'DENIED', 'ABA
 export class RmController {
   constructor(private readonly rm: RmService) {}
 
+  @Post('no-shows/close-day')
+  @Roles(UserRole.BM, UserRole.ADMIN)
+  @ApiOperation({ summary: 'BM/Admin: mark a finished day absent for placements with no check-in (the 23:50 job, run by hand; body { date })' })
+  closeNoShowDay(@Body() body: { date?: string }) {
+    return this.rm.closeNoShowDay(body?.date);
+  }
+
   @Get('no-shows')
   @ApiOperation({ summary: "Today's placements past their shift start with no check-in (QA WP2.5): staff, phone, client, how late" })
   noShows(@Req() req: { user: AuthUser }) {

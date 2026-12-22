@@ -388,8 +388,11 @@ export class TrackingService {
    * duty (open stay) is not a no-show. `withStartOnly`: only those with a
    * known shift start (the alerts need it; the day-end absent does not).
    */
-  async noShows(opts: { withStartOnly: boolean; rmId?: string; branchId?: string }) {
-    const { date: today, hhmm } = istNow();
+  async noShows(opts: { withStartOnly: boolean; rmId?: string; branchId?: string; date?: string }) {
+    const now = istNow();
+    const today = opts.date ?? now.date;
+    // A past day is over: no lateness to count, only "no check-in at all".
+    const hhmm = opts.date && opts.date < now.date ? '23:59' : now.hhmm;
     const day = dbDate(today);
     const dow = new Date(`${today}T00:00:00Z`).getUTCDay();
     const nowMin = Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5));
@@ -495,11 +498,20 @@ export class TrackingService {
    * entry is marked absent (source SYSTEM) (D3). Switch `no_show_alerts`.
    */
   @Cron('50 23 * * *', { timeZone: 'Asia/Kolkata' })
-  async markNoShowAbsent() {
-    if (!(await this.appConfig.all()).features.no_show_alerts) return 0;
-    const day = dbDate(istNow().date);
+  async markNoShowAbsent(forDate?: string) {
+    if (!forDate && !(await this.appConfig.all()).features.no_show_alerts) return 0;
+    // The day being closed. A run that comes late — after midnight, because
+    // the server was asleep or restarting — closes the day that just ended,
+    // never the new one (found 2026-12-23: a 00:34 run marked the new day).
+    const now = istNow();
+    const target = forDate ?? (now.hhmm < '12:00' ? addDays(now.date, -1) : now.date);
+    if (!forDate && now.hhmm >= '12:00' && now.hhmm < '23:00') return 0;
+    if (target > now.date || (target === now.date && now.hhmm < '23:00')) {
+      throw new BadRequestException(`${target} is not over yet — a day is closed from 23:00 on.`);
+    }
+    const day = dbDate(target);
     let marked = 0;
-    for (const { placement: p } of await this.noShows({ withStartOnly: false })) {
+    for (const { placement: p } of await this.noShows({ withStartOnly: false, date: target })) {
       const r = await this.prisma.staffDailyAttendance.createMany({
         data: [{
           staffId: p.staffId, placementId: p.id, branchId: p.branchId, attendanceDate: day, status: 'ABSENT',

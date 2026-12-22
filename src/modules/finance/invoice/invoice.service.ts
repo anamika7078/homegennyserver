@@ -1,4 +1,4 @@
-import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, BadRequestException, ConflictException } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { amountInWords } from '../../../common/finance/amount-in-words.util';
 import { buildServiceLines, periodRange, type ServiceLine } from '../../../common/finance/service-lines.util';
@@ -885,7 +885,52 @@ export class FinanceInvoiceService {
    * payable. Before this, a DRAFT invoice's payroll was already on payslips and
    * could be paid out at a rate nobody had checked.
    */
-  async approveInvoice(id: string, actorId?: string) {
+  /**
+   * Staff-app days in an invoice's period the family has not settled: still
+   * waiting (PENDING) or disputed (QA R18, WP3.1). An auto-confirmed day
+   * (DEEMED) is settled. Null for an invoice that is not a client invoice.
+   */
+  async openAttendanceDays(invoiceId: string) {
+    const [inv] = await this.dataSource.query(
+      `SELECT ci.client_id,
+              COALESCE(ci.period_from, make_date(ci.period_year, ci.period_month, 1))::text AS period_from,
+              COALESCE(ci.period_to, (make_date(ci.period_year, ci.period_month, 1) + INTERVAL '1 month - 1 day')::date)::text AS period_to
+         FROM client_invoices ci WHERE ci.id = $1`,
+      [invoiceId],
+    ).catch(() => []) as { client_id: string; period_from: string; period_to: string }[];
+    if (!inv?.client_id) return null;
+    return this.dataSource.query(
+      `SELECT sda.id, sda.attendance_date::text AS date, sda.client_status, sda.client_note, sa.full_name AS staff_name
+         FROM staff_daily_attendance sda
+         JOIN placements p ON p.id = sda.placement_id
+         JOIN staff_applicants sa ON sa.id = sda.staff_id
+        WHERE p.client_id = $1 AND sda.source = 'STAFF_APP'
+          AND sda.client_status IN ('PENDING','DISPUTED')
+          AND sda.attendance_date BETWEEN $2::date AND $3::date
+        ORDER BY sda.attendance_date, sa.full_name`,
+      [inv.client_id, inv.period_from, inv.period_to],
+    ) as Promise<{ id: string; date: string; client_status: string; client_note: string | null; staff_name: string }[]>;
+  }
+
+  async approveInvoice(id: string, actorId?: string, body: { overrides?: { attendance_id?: string; reason?: string }[] } = {}) {
+    // No approval while the family has days still open, unless Finance
+    // overrides each one with a reason (QA R18, WP3.1).
+    const open = await this.openAttendanceDays(id);
+    const overrides = new Map(
+      (Array.isArray(body.overrides) ? body.overrides : [])
+        .filter((o) => o?.attendance_id && String(o.reason ?? '').trim().length >= 5)
+        .map((o) => [String(o.attendance_id), String(o.reason).trim()]),
+    );
+    const unexplained = (open ?? []).filter((d) => !overrides.has(d.id));
+    if (unexplained.length) {
+      throw new ConflictException({
+        message:
+          `${unexplained.length} day(s) in this period are not confirmed by the family. ` +
+          'Wait for them, or give a reason for each day to approve anyway.',
+        open_days: unexplained,
+      });
+    }
+    const used = (open ?? []).map((d) => ({ attendance_id: d.id, date: d.date, staff_name: d.staff_name, status: d.client_status, reason: overrides.get(d.id)! }));
     const out = await this.dataSource.transaction(async (m) => {
       const rows = await m.query(
         `SELECT id, status, invoice_number FROM client_invoices WHERE id = $1 FOR UPDATE`, [id],
@@ -907,7 +952,24 @@ export class FinanceInvoiceService {
       );
       // The signed muster roll this was approved on is frozen under it.
       const rollsLocked = await lockMusterRollForInvoice(m, id);
-      return { from: inv.status, invoice_number: inv.invoice_number, released, rollsLocked };
+      // Each overridden day keeps Finance's reason, on the day and on the audit trail.
+      for (const o of used) {
+        await m.query(
+          `UPDATE staff_daily_attendance
+              SET notes = TRIM(BOTH ' ' FROM COALESCE(notes, '') || ' Finance approved invoice ' || $2 || ' over this day: ' || $3),
+                  updated_at = NOW()
+            WHERE id = $1`,
+          [o.attendance_id, inv.invoice_number, o.reason],
+        );
+      }
+      if (used.length) {
+        await m.query(
+          `INSERT INTO audit_logs (id, actor_id, entity_type, entity_id, action, metadata, created_at)
+           VALUES (gen_random_uuid(), $1, 'client_invoice', $2, 'APPROVAL', $3::jsonb, NOW())`,
+          [actorId ?? null, id, JSON.stringify({ invoice_number: inv.invoice_number, attendance_overrides: used })],
+        );
+      }
+      return { from: inv.status, invoice_number: inv.invoice_number, released, rollsLocked, overridden: used.length };
     });
     // Not a client invoice: an HR employee_payrolls row shown alongside them.
     if (!out) return this.transition(id, 'APPROVED', 'Invoice approved successfully');
@@ -921,6 +983,7 @@ export class FinanceInvoiceService {
       message: 'Invoice approved successfully',
       payslips_released: out.released.length,
       muster_roll_locked: out.rollsLocked > 0,
+      days_overridden: out.overridden,
     };
   }
 
@@ -995,6 +1058,8 @@ export class FinanceInvoiceService {
     }
 
     return {
+      // The days that block approval, for the dialog's "override with reason" (WP3.1).
+      open_days: (await this.openAttendanceDays(invoiceId)) ?? [],
       client_id: inv.client_id,
       period_month: inv.period_month,
       period_year: inv.period_year,
