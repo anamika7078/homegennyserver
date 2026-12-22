@@ -38,6 +38,8 @@ export class HealthController {
       portal_users_expected: PORTAL_USERS.length,
       timestamp: new Date().toISOString(),
       version: '2.0.0',
+      // Which running backend answered: the deploy switch checks it (QA_FIX_PLAN.md WP0.6).
+      instance: process.env.INSTANCE_NAME || 'main',
     };
   }
 
