@@ -935,6 +935,28 @@ model Invoice {
   @@map("client_invoices")
 }
 
+/// QA fix WP1.12: a request to delete an app account (app or website form). Additive table: scratch/_account_deletion_migration.js.
+model AccountDeletionRequest {
+  id           String    @id @default(uuid()) @db.Uuid
+  userId       String?   @map("user_id") @db.Uuid
+  role         String?   @db.VarChar(20)
+  phone        String    @db.VarChar(20)
+  fullName     String?   @map("full_name") @db.VarChar(200)
+  reason       String?
+  source       String    @default("APP") @db.VarChar(10)
+  status       String    @default("PENDING") @db.VarChar(20)
+  decidedBy    String?   @map("decided_by") @db.Uuid
+  decidedAt    DateTime? @map("decided_at") @db.Timestamptz(6)
+  decisionNote String?   @map("decision_note")
+  summary      Json      @default("{}")
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([status, createdAt], map: "idx_account_deletion_status")
+  @@index([userId], map: "idx_account_deletion_user")
+  @@map("account_deletion_requests")
+}
+
 model Notification {
   id        String              @id @default(uuid()) @db.Uuid
   userId    String?             @map("user_id") @db.Uuid

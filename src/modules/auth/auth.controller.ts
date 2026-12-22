@@ -1,7 +1,7 @@
-import { Controller, Post, Body, Request, UseGuards, Get, Req } from '@nestjs/common';
+import { Controller, Post, Body, Request, UseGuards, Get, Req, ForbiddenException } from '@nestjs/common';
 import { ApiTags, ApiBearerAuth, ApiOperation, ApiBody, ApiResponse } from '@nestjs/swagger';
 import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
-import { AuthService } from './auth.service';
+import { AuthService, OFFICE_USE_WEBSITE, OTP_LOGIN_ROLES } from './auth.service';
 import { JwtAuthGuard } from './guards/jwt-auth.guard';
 import { RegisterCustomerDto } from './dto/register-customer.dto';
 import { RegisterStaffDto } from './dto/register-staff.dto';
@@ -82,6 +82,10 @@ const TAG_MOBILE_ONLY = ['Mobile App Auth APIs'];
 @Controller({ path: 'auth', version: '1' })
 export class AuthController {
   constructor(private readonly authService: AuthService) {}
+
+  private fromMobileApp(req: { headers?: Record<string, string | string[] | undefined> }) {
+    return String(req.headers?.['x-hg-client'] ?? '').toLowerCase() === 'mobile-app';
+  }
 
   private clientMeta(req: { ip?: string; headers?: Record<string, string | string[] | undefined> }) {
     return {
@@ -253,8 +257,20 @@ export class AuthController {
     // Cheap check first: a locked-out account never reaches the password hash,
     // so a grinder cannot use this endpoint to burn CPU either.
     this.authService.assertAttemptsRemaining(loginTarget, meta.ip);
+    let user: Awaited<ReturnType<AuthService['validateUser']>>;
     try {
-      const user = await this.authService.validateUser(loginTarget, body.password);
+      user = await this.authService.validateUser(loginTarget, body.password);
+    } catch (e) {
+      await this.authService.recordFailedLogin(loginTarget, { ...meta, failReason: 'INVALID_CREDENTIALS' });
+      throw e;
+    }
+    // The mobile app names itself; office roles work on the website only (QA R12).
+    // The password was right, so this is not a failed attempt.
+    if (this.fromMobileApp(req) && !OTP_LOGIN_ROLES.has(user.role)) {
+      this.authService.clearFailedAttempts(loginTarget, meta.ip);
+      throw new ForbiddenException(OFFICE_USE_WEBSITE);
+    }
+    try {
       const result = await this.authService.login(user, { ...meta, totp: body.totp });
       this.authService.clearFailedAttempts(loginTarget, meta.ip);
       return result;

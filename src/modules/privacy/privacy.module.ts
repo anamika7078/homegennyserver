@@ -1,9 +1,12 @@
 import { Module } from '@nestjs/common';
-import { PrivacyController } from './privacy.controller';
+import { AuthModule } from '../auth/auth.module';
+import { AdminAccountDeletionController, MyAccountDeletionController, PublicAccountDeletionController } from './privacy.controller';
 import { PrivacyService } from './privacy.service';
 
+/** Account deletion requests (QA R42, WP1.12). */
 @Module({
-  controllers: [PrivacyController],
-  providers: [PrivacyService]
+  imports: [AuthModule],
+  controllers: [MyAccountDeletionController, PublicAccountDeletionController, AdminAccountDeletionController],
+  providers: [PrivacyService],
 })
 export class PrivacyModule {}

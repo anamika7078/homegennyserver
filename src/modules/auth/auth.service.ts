@@ -42,7 +42,9 @@ import { hashRefreshToken, refreshTokenMatches } from '../../common/utils/refres
 const MOCK_OTP_FALLBACK = '123456';
 
 /** The app roles that sign in with a mobile OTP. Office roles keep password (+ TOTP) login. */
-const OTP_LOGIN_ROLES = new Set(['CLIENT', 'STAFF']);
+export const OTP_LOGIN_ROLES = new Set(['CLIENT', 'STAFF']);
+/** Message for an office login tried from the mobile app (QA R12): office work is on the website. */
+export const OFFICE_USE_WEBSITE = 'This is an office account. Please sign in on the HomeGenny website (homegenny.com).';
 
 /**
  * One stored form per number: digits only, and an Indian +91/91 prefix on a
@@ -341,6 +343,28 @@ export class AuthService {
   }
 
   /**
+   * Checks a login OTP from POST /auth/otp/send without signing in, and uses it
+   * up. For proving the number belongs to the person outside the app, e.g. the
+   * website's account-deletion form. Returns the normalised phone.
+   */
+  consumeLoginOtp(rawPhone: string, rawOtp: string): string {
+    const phone = normalizePhone(String(rawPhone ?? ''));
+    const otp = String(rawOtp ?? '').trim();
+    if (!phone || !otp) throw new BadRequestException('Please enter your mobile number and the OTP.');
+    const issued = this.loginOtps.get(phone);
+    if (!issued || Date.now() > issued.expiresAt) {
+      throw new BadRequestException('This OTP has expired — request a new one.');
+    }
+    if (issued.otp !== otp) {
+      issued.tries += 1;
+      if (issued.tries >= AuthService.LOGIN_OTP_MAX_TRIES) this.loginOtps.delete(phone);
+      throw new UnauthorizedException('Incorrect OTP.');
+    }
+    this.loginOtps.delete(phone);
+    return phone;
+  }
+
+  /**
    * Checks the code, then signs in — or, for a number with no account yet,
    * registers it first (role required) and signs in. Returns the normal
    * login response plus `is_new_user`.
@@ -367,7 +391,7 @@ export class AuthService {
     if (existing) {
       this.loginOtps.delete(phone);
       if (!OTP_LOGIN_ROLES.has(existing.role)) {
-        throw new ForbiddenException('This number belongs to an office account — sign in with your password.');
+        throw new ForbiddenException(OFFICE_USE_WEBSITE);
       }
       if (!existing.is_active) throw new UnauthorizedException('Account is inactive');
       const res = await this.login(existing, meta);
