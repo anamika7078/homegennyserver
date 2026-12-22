@@ -1,7 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { DataSource } from 'typeorm';
-import { EventEmitter2 } from '@nestjs/event-emitter';
+import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
+import { cycleEndsOn, monthBounds } from '../../common/finance/period.util';
+import { addDaysIso, istToday } from '../../common/finance/period-approval';
 import { PrismaService } from '../../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PayrollService } from '../payroll/payroll.service';
@@ -88,6 +90,43 @@ export class EnterpriseCronService {
         generated: invoiced,
         skipped: invSkipped,
       });
+    }
+  }
+
+  /**
+   * The client (or the RM for them) approved a week or a month. If that
+   * client's billing period has already closed and is not invoiced, make the
+   * invoice now instead of waiting — the 06:00 run only looks at periods that
+   * closed yesterday. Still refused (and only logged) while someone else at
+   * the same client is waiting for approval.
+   */
+  @OnEvent('attendance.period_approved', { async: true })
+  async invoiceAfterApproval(e: { client_id: string; from: string; to: string }) {
+    const months = [...new Set([e.from.slice(0, 7), e.to.slice(0, 7)])];
+    const yesterday = addDaysIso(istToday(), -1);
+    for (const ym of months) {
+      try {
+        const [year, month] = ym.split('-').map(Number);
+        const [c] = await this.dataSource.query<{ customer_name: string; billing_cycle: string }[]>(
+          `SELECT customer_name, billing_cycle FROM finance_customers WHERE id = $1`, [e.client_id],
+        );
+        if (!c || c.billing_cycle === 'MANUAL') continue;
+        const b = monthBounds(month, year);
+        let close: string | null = null;
+        for (let d = b.from; d <= b.to && d <= yesterday; d = addDaysIso(d, 1)) if (cycleEndsOn(c.billing_cycle, d)) close = d;
+        if (!close) continue;
+        const [last] = await this.dataSource.query<{ to: string | null }[]>(
+          `SELECT max(period_to)::text AS to FROM client_invoices
+            WHERE client_id = $1 AND period_month = $2 AND period_year = $3 AND is_consolidated = true AND status <> 'CANCELLED'`,
+          [e.client_id, month, year],
+        );
+        if (last?.to && last.to >= close) continue;
+        const r = await this.consolidatedInvoices.generate(e.client_id, month, year, undefined, close);
+        this.logger.log(`[APPROVAL_BILLING] ${c.customer_name} ${ym} up to ${close}: invoice ${r.invoice.invoice_number}`);
+        this.events.emit('cron.attendance_invoices_generated', { month, year, generated: 1, skipped: 0 });
+      } catch (err) {
+        this.logger.warn(`[APPROVAL_BILLING] client ${e.client_id} ${ym}: ${(err as Error).message}`);
+      }
     }
   }
 

@@ -966,7 +966,25 @@ export class FinanceInvoiceService {
     const mode = inv.attendance_proof_mode ?? 'APP';
     const signed = roll?.signed ?? null;
 
+    // The client's week / month approvals that cover this period.
+    const period_approvals = (await this.dataSource.query(
+      `SELECT a.period_type, a.period_from::text AS period_from, a.period_to::text AS period_to, a.via, a.note,
+              a.approved_at, u.full_name AS approved_by, sa.full_name AS staff_name
+         FROM attendance_period_approvals a
+         JOIN staff_applicants sa ON sa.id = a.staff_id
+         LEFT JOIN users u ON u.id = a.approved_by
+        WHERE a.client_id = $1 AND a.period_from <= $3::date AND a.period_to >= $2::date
+        ORDER BY a.period_type DESC, a.period_from, sa.full_name`,
+      [inv.client_id, inv.period_from, inv.period_to],
+    ).catch(() => [])) as {
+      period_type: string; period_from: string; period_to: string; via: string; note: string | null;
+      approved_at: Date; approved_by: string | null; staff_name: string;
+    }[];
+
     const warnings: string[] = [];
+    if (!period_approvals.some((a) => a.period_type === 'MONTH')) {
+      warnings.push('The client has not approved this month\'s attendance (week/month approval).');
+    }
     if (app_days.PENDING) warnings.push(`${app_days.PENDING} staff-app day(s) not yet confirmed by the client.`);
     if (app_days.DISPUTED) warnings.push(`${app_days.DISPUTED} day(s) disputed by the client — not billed until the RM resolves them.`);
     if (!signed && (mode !== 'APP' || (by_source.RM ?? 0) > 0)) {
@@ -985,6 +1003,7 @@ export class FinanceInvoiceService {
       proof_mode: mode,
       days_by_source: by_source,
       staff_app_days: app_days,
+      period_approvals: period_approvals.map((a) => ({ ...a, approved_at: new Date(a.approved_at).toISOString() })),
       muster_roll: signed
         ? {
             version: signed.version, sign_method: signed.sign_method, signed_at: signed.signed_at,

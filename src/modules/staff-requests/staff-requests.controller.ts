@@ -3,6 +3,7 @@ import { ApiBearerAuth, ApiBody, ApiOperation, ApiQuery, ApiTags } from '@nestjs
 import { Roles, UserRole } from '../auth/decorators/roles.decorator';
 import { AuthUser } from '../../common/guards/branch-scope.util';
 import { StaffRequestsService } from './staff-requests.service';
+import { LegalService } from '../legal/legal.service';
 
 const REQUEST_BODY = {
   schema: {
@@ -51,13 +52,32 @@ const REQUEST_BODY = {
 @Roles(UserRole.CLIENT)
 @Controller({ path: 'client/staff-requests', version: '1' })
 export class ClientStaffRequestsController {
-  constructor(private readonly svc: StaffRequestsService) {}
+  constructor(
+    private readonly svc: StaffRequestsService,
+    private readonly legal: LegalService,
+  ) {}
 
   @Post()
-  @ApiOperation({ summary: 'Ask for staff. The RM is assigned automatically and gets notified.' })
+  @ApiOperation({
+    summary: 'Ask for staff. The RM is assigned automatically and gets notified.',
+    description:
+      'Send terms_version: the Terms & Conditions version the client ticked on the last step (GET /legal/terms). ' +
+      'With the consent switch on, missing or old → 400 TERMS_NOT_ACCEPTED { current_version }.',
+  })
   @ApiBody(REQUEST_BODY)
-  create(@Req() req: { user: { id: string } }, @Body() body: Record<string, unknown>) {
-    return this.svc.createFromClient(req.user.id, body);
+  async create(
+    @Req() req: { user: { id: string }; ip?: string; headers?: Record<string, string | string[] | undefined> },
+    @Body() body: Record<string, unknown>,
+  ) {
+    const termsVersion = await this.legal.checkRequestTerms(body?.terms_version);
+    const created = await this.svc.createFromClient(req.user.id, body);
+    if (termsVersion != null) {
+      const ua = req.headers?.['user-agent'];
+      await this.legal.recordRequestConsent(req.user.id, termsVersion, (created as { id?: string })?.id ?? null, {
+        ip: req.ip, userAgent: typeof ua === 'string' ? ua : undefined,
+      });
+    }
+    return created;
   }
 
   @Get()

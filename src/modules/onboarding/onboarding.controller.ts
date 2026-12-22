@@ -3,6 +3,7 @@ import { ApiBearerAuth, ApiBody, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Roles, UserRole } from '../auth/decorators/roles.decorator';
 import { Public } from '../auth/decorators/public.decorator';
 import { OnboardingService } from './onboarding.service';
+import { LegalService } from '../legal/legal.service';
 
 type Req = { user: { id: string; role: string } };
 
@@ -32,7 +33,10 @@ const STAFF_PROFILE_SCHEMA = {
 @Roles(UserRole.CLIENT, UserRole.STAFF)
 @Controller({ path: 'me', version: '1' })
 export class MeOnboardingController {
-  constructor(private readonly svc: OnboardingService) {}
+  constructor(
+    private readonly svc: OnboardingService,
+    private readonly legal: LegalService,
+  ) {}
 
   @Get('onboarding')
   @ApiOperation({
@@ -41,8 +45,10 @@ export class MeOnboardingController {
       '{ role, profile_complete, missing[], next_step, rm }. Until profile_complete, every write except the profile ' +
       'routes is refused with 403 PROFILE_INCOMPLETE. docs/REGISTRATION_ONBOARDING_PLAN.md.',
   })
-  status(@Req() req: Req) {
-    return this.svc.status(req.user);
+  async status(@Req() req: Req) {
+    const out = await this.svc.status(req.user);
+    // Terms/Privacy still to agree to — the app shows "I agree and continue" first.
+    return { ...out, consent_required: await this.legal.requiredFor(req.user.id, req.user.role) };
   }
 }
 
