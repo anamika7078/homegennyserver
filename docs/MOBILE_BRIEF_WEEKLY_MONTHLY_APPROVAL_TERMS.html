@@ -1,0 +1,122 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mobile brief: Terms consent and attendance approval cards</title>
+<meta name="claude:search" content="A developer brief for the mobile app team: the screens and API calls for Terms and Privacy consent (I agree and continue) and for weekly and monthly attendance approval cards with one Approve button. Reads like API documentation with code samples and status-code tables.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Sofia+Sans+Condensed:wght@800&family=Instrument+Sans:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#120d0b);--ink:light-dark(#151312,#f3efec);--mute:light-dark(#5d5651,#b5aca6);--acc:light-dark(#e8400f,#ff6a3d);--line:light-dark(#e6e0dc,#2b2420);--code:light-dark(#f6f3f1,#1c1512)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 "Instrument Sans",system-ui,sans-serif;overflow-x:clip}
+pre,.scroll{overflow-x:auto}code{overflow-wrap:anywhere;font:13.5px/1.5 ui-monospace,Consolas,monospace}html{scroll-padding-top:72px}
+header{background:var(--acc);color:#fff;padding:48px 20px 40px}
+header div,main,nav div{max-width:900px;margin:0 auto}
+h1{font:800 clamp(34px,6vw,52px)/1.05 "Sofia Sans Condensed",sans-serif;margin:0 0 14px}
+header p{margin:0;max-width:65ch;font-size:17px}
+nav{border-bottom:1px solid var(--line);background:var(--bg)}
+nav div{display:flex;gap:18px;padding:12px 20px;overflow-x:auto}nav a{flex:none;color:var(--ink);text-decoration:none;font-weight:600;font-size:14px}nav a:hover{color:var(--acc)}
+@media(min-width:900px){nav{position:sticky;top:0;z-index:2}}
+main{padding:8px 20px 64px}
+h2{font:800 32px/1.1 "Sofia Sans Condensed",sans-serif;margin:44px 0 12px;color:var(--acc)}
+h3{font-size:19px;margin:30px 0 8px}
+p,li{max-width:70ch}li{margin:4px 0}
+p code,li code,td code{background:var(--code);padding:1px 5px;border-radius:4px}
+.code{position:relative;margin:14px 0}.code pre{background:var(--code);border:1px solid var(--line);border-radius:8px;padding:14px 16px;margin:0}
+.copy{position:absolute;top:8px;right:8px;font:600 13px "Instrument Sans",sans-serif;min-height:32px;padding:4px 12px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);cursor:pointer}
+.copy:focus-visible,nav a:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+table{border-collapse:collapse;width:100%;margin:14px 0}th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}th{font-size:14px;color:var(--mute)}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--mute)}.stack td:empty{display:none}}
+</style><script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script></head><body>
+<header><div><h1>Mobile brief: Terms consent and attendance approval cards</h1><p>The APIs are live on homegenny.com. This covers three changes: separate client and staff Terms and one Privacy Policy with "I agree and continue", plus the weekly (Mon–Sun) and monthly attendance cards the client approves. No invoice is made until the month is approved.</p></div></header>
+<nav><div class="scroll"><a href="#1-terms-privacy-client-app-staff-app">1. Terms &amp; Privacy (client app + staff app)</a><a href="#2-3-attendance-approval-cards-client-app">2 + 3. Attendance approval cards (client app)</a></div></nav>
+<main>
+<p><strong>Status: APIs final and on the server.</strong> Base: <code>https://homegenny.com/api/v1</code>. Every answer comes in the usual envelope <code>{ success, data }</code>. The shapes below are the <code>data</code> part. Calls use the logged-in user's bearer token unless marked *public*.</p>
+<p>There are three changes:</p><ul><li>Terms &amp; Privacy: "I agree and continue" (client app + staff app)</li><li>Weekly approval card (client app)</li><li>Monthly approval card (client app)</li></ul>
+<h2 id="1-terms-privacy-client-app-staff-app">1. Terms &amp; Privacy (client app + staff app)</h2>
+<p><strong>Clients and staff have different Terms.</strong> The client app uses the client Terms (<code>CLIENT_TERMS</code>), the staff app uses the staff Terms (<code>STAFF_TERMS</code>). The Privacy Policy (<code>PRIVACY</code>) is the same for both.</p>
+<h3 id="screens">Screens</h3>
+<ul><li><strong>Settings / Profile → two separate rows:</strong> "Terms &amp; Conditions" and "Privacy Policy". Each opens the text from the API: client app <code>GET /legal/client-terms</code>, staff app <code>GET /legal/staff-terms</code>, both apps <code>GET /legal/privacy</code>. Show <code>body_html</code> in a web view, or render <code>body_md</code>.</li><li><strong>"I agree and continue" screen.</strong> It shows the title and version of both documents, a link to each, and one checkbox: "I have read and agree to the Terms &amp; Conditions and Privacy Policy". The button stays disabled until the box is ticked.<ul><li>It appears right after OTP sign-up, before the profile form (client and staff).</li><li>It also appears on any later login or app start where <code>consent_required</code> is not empty, for example after we publish a new version.</li></ul></li><li><strong>Client → New staff request, last step (just before Submit):</strong> a required tick "I agree to the Terms &amp; Conditions", with a link to the text.</li></ul>
+<h3 id="apis">APIs</h3>
+<div class="code"><button class="copy" type="button">Copy</button><pre><code>GET /legal                (public) → { documents: [ { type: "CLIENT_TERMS", version: 1, title, updated_at },
+                                                  { type: "STAFF_TERMS", … }, { type: "PRIVACY", … } ] }
+GET /legal/client-terms   (public)  client app
+GET /legal/staff-terms    (public)  staff app
+GET /legal/privacy        (public)  both apps
+→ { "type": "CLIENT_TERMS", "version": 1, "title": "Terms &amp; Conditions for Clients", "updated_at": "2026-12-22",
+    "body_md": "…", "body_html": "&lt;p&gt;…&lt;/p&gt;&lt;h2&gt;1. What HomeGenny does&lt;/h2&gt;…" }</code></pre></div>
+<p><strong>What is still to agree to</strong> comes in three places:</p>
+<ul><li>the answer to <code>POST /auth/otp/verify</code></li><li><code>GET /me/onboarding</code></li><li><code>GET /me/consents</code></li></ul>
+<p>All three have this field:</p>
+<div class="code"><button class="copy" type="button">Copy</button><pre><code>client: "consent_required": [ { "type": "CLIENT_TERMS", "version": 1 }, { "type": "PRIVACY", "version": 1 } ]
+staff:  "consent_required": [ { "type": "STAFF_TERMS",  "version": 1 }, { "type": "PRIVACY", "version": 1 } ]</code></pre></div>
+<p>An empty list means nothing is pending. When it's not empty, show the agree screen. Load the texts named in the list. On Agree, send the same list back:</p>
+<div class="code"><button class="copy" type="button">Copy</button><pre><code>POST /me/consents
+{ "accept": [ { "type": "CLIENT_TERMS", "version": 1 }, { "type": "PRIVACY", "version": 1 } ] }
+→ { "consent_required": [] }</code></pre></div>
+<p>A staff login sending <code>CLIENT_TERMS</code> (or a client sending <code>STAFF_TERMS</code>) gets <code>400</code>. <code>400 OLD_VERSION { current_version }</code> means a newer version was published in the meantime. Reload the texts and show them again.</p>
+<p><strong>The gate.</strong> When our Admin turns it on (it's off until your new build is with users), any write by a user who hasn't agreed returns: <code>403 { error: "CONSENT_REQUIRED", consent_required: [...] }</code>. Reads keep working. If you get this error anywhere, open the agree screen.</p>
+<p><strong>Staff request.</strong> Send the client Terms version the client ticked:</p>
+<div class="code"><button class="copy" type="button">Copy</button><pre><code>POST /client/staff-requests
+{ …existing fields…, "terms_version": 1 }</code></pre></div>
+<p>When the gate is on and the field is missing or old: <code>400 { error: "TERMS_NOT_ACCEPTED", current_version: 1 }</code>. Show the tick again with the current text. Get the current version from <code>GET /legal/client-terms</code> when the request screen opens.</p>
+<h2 id="2-3-attendance-approval-cards-client-app">2 + 3. Attendance approval cards (client app)</h2>
+<p>Staff mark attendance in the app as today. The client then approves:</p>
+<ul><li><strong>each week (Monday to Sunday)</strong>: approving confirms those days for billing;</li><li><strong>each month</strong>: approving sends that staff member's month to invoicing. <strong>No invoice is made until the month is approved.</strong></li></ul>
+<p>Nothing is approved automatically. If the client doesn't approve, the RM approves for them from the office website after they confirm by phone or on paper.</p>
+<h3 id="card-design">Card design</h3>
+<p>It looks like the staff snapshot card, but simpler:</p>
+<div class="code"><button class="copy" type="button">Copy</button><pre><code>┌───────────────────────────────────────────────┐
+│ (A)  Anamika · Skilled Caretaker              │
+│      Week · 14–20 Dec           6 present      │
+│                                               │
+│   M   T   W   T   F   S   S                    │
+│   ●   ●   ●   ●   ●   ●   ○                    │
+│  14  15  16  17  18  19  20                    │
+│                                               │
+│            [  Approve attendance  ]           │
+└───────────────────────────────────────────────┘</code></pre></div>
+<ul><li><strong>Not on this card:</strong> replacement lines, Daily care, Instruct, Location, Chat.</li><li>Every day comes with both <code>day_of_month</code> (14) and the day name (<code>day_name</code> "Monday", <code>day_abbr</code> "Mon", <code>day_short</code> "M"). Show either one, or both, as you prefer.</li><li><strong>Week:</strong> always 7 dots, Monday to Sunday.</li><li><strong>Month:</strong> 28–31 dots, best shown in rows of 7 numbered 1, 2, 3 …</li><li>Dot colour comes from <code>color</code>:<ul><li><code>GREEN</code>: present</li><li><code>AMBER</code>: half day</li><li><code>RED</code>: absent</li><li><code>BLUE</code>: leave</li><li><code>GREY</code>: not marked or week off</li><li><code>PURPLE</code>: disputed, under RM review</li></ul></li><li>The button depends on <code>approval.status</code>:<ul><li><code>PENDING</code>: active <strong>Approve</strong> button.</li><li><code>APPROVED</code>: a green "Approved ✓" with <code>approved_at</code>. When <code>approved_via</code> is <code>RM_ON_BEHALF</code>, write "Approved by your RM".</li><li><code>NOT_DUE</code>: the week or month isn't over yet. Show the dots, a disabled button, and <code>blocked_reason</code>.</li><li><code>BLOCKED</code>: a day is disputed. Disabled button with <code>blocked_reason</code> ("1 day under RM review…").</li></ul></li><li><code>approval.changed_after_approval = true</code> means the attendance changed after an earlier approval, so it needs approving again. Show a small note.</li><li>Optional: tapping a dot opens the existing dispute sheet <code>POST /client/attendance/:attendance_id/dispute</code>.</li></ul>
+<p><strong>Where to show it:</strong></p>
+<ul><li><strong>Home:</strong> a banner "Approve attendance (N)" when <code>GET /client/attendance/cards/pending</code> returns <code>total &gt; 0</code>. Tapping it opens the screen below.</li><li><strong>New screen "Attendance approval":</strong> two tabs, <strong>Week | Month</strong>, with ‹ › arrows to move between periods (use <code>previous</code> / <code>next</code>). It opens on the last finished week or month.</li></ul>
+<h3 id="apis">APIs</h3>
+<div class="code"><button class="copy" type="button">Copy</button><pre><code>GET /client/attendance/cards?period=week                    (last finished Mon–Sun week)
+GET /client/attendance/cards?period=week&amp;from=2026-12-16    (any day of the wanted week)
+GET /client/attendance/cards?period=month                   (last month)
+GET /client/attendance/cards?period=month&amp;month=2026-11</code></pre></div>
+<div class="code"><button class="copy" type="button">Copy</button><pre><code>{
+  "period": { "type": "WEEK", "from": "2026-12-14", "to": "2026-12-20", "label": "Week · 14–20 Dec", "ended": true },
+  "previous": "2026-12-07",
+  "next": "2026-12-21",
+  "pending_count": 2,
+  "cards": [
+    {
+      "placement_id": "uuid",
+      "staff": { "id": "uuid", "first_name": "Anamika", "series": "SC", "series_label": "Skilled Caretaker",
+                 "photo_url": "/client/staff/uuid/photo" },
+      "days": [
+        { "date": "2026-12-14", "day_of_month": 14, "day_name": "Monday", "day_abbr": "Mon", "day_short": "M",
+          "attendance": "PRESENT", "client_status": "PENDING", "color": "GREEN",
+          "attendance_id": "uuid", "future": false }
+      ],
+      "summary": { "present": 6, "half_day": 0, "absent": 0, "leave": 0, "none": 1, "marked": 6, "total_days": 7 },
+      "approval": { "status": "PENDING", "can_approve": true, "blocked_reason": null,
+                    "changed_after_approval": false, "approved_at": null, "approved_via": null }
+    }
+  ]
+}</code></pre></div>
+<ul><li>For a month, <code>previous</code> and <code>next</code> are <code>YYYY-MM</code>. Pass them back as <code>month</code>.</li><li><code>attendance</code> is one of: PRESENT | HALF_DAY | ABSENT | LEAVE | NONE. <code>attendance_id</code> is null when the day isn't marked.</li><li>One card is listed for each staff member with at least one marked day in the period.</li></ul>
+<p><strong>Home banner:</strong></p>
+<div class="code"><button class="copy" type="button">Copy</button><pre><code>GET /client/attendance/cards/pending
+→ { "total": 3, "periods": [ { "type": "WEEK", "from": "2026-12-14", "to": "2026-12-20", "label": "Week · 14–20 Dec",
+                               "ended": true, "pending": 1, "blocked": 0 }, … ] }</code></pre></div>
+<p>This covers the last 4 weeks and the last 2 months.</p>
+<p><strong>Approve:</strong></p>
+<div class="code"><button class="copy" type="button">Copy</button><pre><code>POST /client/attendance/cards/approve
+{ "placement_id": "uuid", "period": "week",  "from": "2026-12-14" }
+{ "placement_id": "uuid", "period": "month", "month": "2026-11" }
+→ the updated card (same shape as one item of cards[])</code></pre></div>
+<div class="scroll"><table class="stack"><thead><tr><th>Code</th><th>When</th></tr></thead><tbody><tr><td>201</td><td>Approved. Calling it again returns the same card, so it's safe to retry.</td></tr><tr><td>409 <code>PERIOD_NOT_ENDED</code></td><td>The week or month isn't over yet</td></tr><tr><td>409 <code>DAY_DISPUTED</code></td><td>A day is under RM review. <code>dates</code> lists which.</td></tr><tr><td>403</td><td>That staff member isn't placed with this client</td></tr></tbody></table></div>
+<h3 id="notifications">Notifications</h3>
+<p>Each one is a row in the client's notifications list, with <code>template</code> and <code>payload { period, from, to, placement_ids }</code>:</p>
+<div class="scroll"><table class="stack"><thead><tr><th>template</th><th>When</th><th>Opens</th></tr></thead><tbody><tr><td><code>ATTENDANCE_WEEK_READY</code></td><td>Monday 9 am, after the week ends</td><td>Approval screen, Week tab, <code>from</code></td></tr><tr><td><code>ATTENDANCE_MONTH_READY</code></td><td>the 1st, 9 am</td><td>Approval screen, Month tab</td></tr><tr><td><code>ATTENDANCE_APPROVAL_REMINDER</code></td><td>the next two mornings if still pending</td><td>same as above</td></tr><tr><td><code>ATTENDANCE_APPROVED_BY_RM</code></td><td>when the RM approved for the client</td><td>Approval screen</td></tr></tbody></table></div>
+<p>The old daily 9 pm "confirm today's attendance" note is no longer sent. The per-day approve and dispute APIs still work, so nothing you've already built breaks.</p></main>
+<script>{document.addEventListener('click',async e=>{const b=e.target.closest('.copy');if(!b)return;try{await navigator.clipboard.writeText(b.nextElementSibling.textContent);b.textContent='Copied'}catch{b.textContent='Select and copy'}setTimeout(()=>b.textContent='Copy',1500)})}</script>
+</body></html>

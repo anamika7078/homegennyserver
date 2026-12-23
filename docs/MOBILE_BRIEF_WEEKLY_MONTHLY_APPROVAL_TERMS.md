@@ -5,9 +5,9 @@ Every answer comes in the usual envelope `{ success, data }`. The shapes below a
 Calls use the logged-in user's bearer token unless marked *public*.
 
 There are three changes:
-1. Terms & Privacy: "I agree and continue" (client app + staff app)
-2. Weekly approval card (client app)
-3. Monthly approval card (client app)
+- Terms & Privacy: "I agree and continue" (client app + staff app)
+- Weekly approval card (client app)
+- Monthly approval card (client app)
 
 ---
 
@@ -17,9 +17,7 @@ There are three changes:
 
 ### Screens
 - **Settings / Profile → two separate rows:** "Terms & Conditions" and "Privacy Policy". Each opens the text from the API: client app `GET /legal/client-terms`, staff app `GET /legal/staff-terms`, both apps `GET /legal/privacy`. Show `body_html` in a web view, or render `body_md`.
-- **"I agree and continue" screen.** It shows the title and version of both documents, a link to each, and one checkbox:
-  "I have read and agree to the Terms & Conditions and Privacy Policy".
-  The button stays disabled until the box is ticked.
+- **"I agree and continue" screen.** It shows the title and version of both documents, a link to each, and one checkbox: "I have read and agree to the Terms & Conditions and Privacy Policy". The button stays disabled until the box is ticked.
   - It appears right after OTP sign-up, before the profile form (client and staff).
   - It also appears on any later login or app start where `consent_required` is not empty, for example after we publish a new version.
 - **Client → New staff request, last step (just before Submit):** a required tick "I agree to the Terms & Conditions", with a link to the text.
