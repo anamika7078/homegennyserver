@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { scoreOf } from './care-score.util';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { CarePlan, CareTask, Prisma, StaffSeries } from '@prisma/client';
 import { randomUUID } from 'crypto';
@@ -914,7 +915,8 @@ export class CarePlanService {
           missed: ts.filter((t) => t.status === 'MISSED').length,
           skipped: ts.filter((t) => t.status === 'SKIPPED' && t.reviewStatus !== 'EXCEPTION').length,
           not_counted: ts.filter((t) => t.reviewStatus === 'EXCEPTION').length,
-          adherence_pct: due.length ? Math.round((due.filter((t) => t.status === 'DONE').length / due.length) * 100) : null,
+          // WP4.3: the same score as Daily care (done with proof ÷ counted tasks).
+          adherence_pct: due.length ? (() => { const sc = scoreOf(ts).score; return sc === null ? null : Math.round(sc); })() : null,
         };
       }),
       vitals: tasks

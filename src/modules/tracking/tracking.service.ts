@@ -24,6 +24,34 @@ import { ShiftVisit, onDutyAt, visitsOf, workedHoursOf, workedMsOf } from './shi
 export const LOCATION_INTERVAL_SEC = 300;
 /** Points closer together than this are dropped. */
 const MIN_GAP_MS = 2 * 60_000;
+/** WP4.3: faster than this between two points is a GPS jump, not travel (150 km/h). */
+const MAX_SPEED_MPS = 42;
+/** Small hops are GPS noise, not jumps; only a jump this long is dropped. */
+const JUMP_MIN_M = 2_000;
+
+type TimedPoint = { lat: number; lng: number; at: Date };
+/** True when getting from a to b would need an impossible speed. */
+function isJump(a: TimedPoint, b: TimedPoint): boolean {
+  const m = metersBetween(a, b);
+  if (m < JUMP_MIN_M) return false;
+  const s = Math.max(1, (b.at.getTime() - a.at.getTime()) / 1000);
+  return m / s > MAX_SPEED_MPS;
+}
+/** Drops points that imply an impossible speed from the last good one. */
+function withoutJumps<T extends TimedPoint>(points: T[], start?: TimedPoint | null): T[] {
+  const out: T[] = [];
+  let prev: TimedPoint | null = start ?? null;
+  for (const p of points) {
+    if (prev && isJump(prev, p)) continue;
+    out.push(p);
+    prev = p;
+  }
+  return out;
+}
+/** Coordinates that can be a home in India at all (WP4.3: one QA home was 5,949 km away). */
+function inIndia(lat: number, lng: number): boolean {
+  return lat >= 6 && lat <= 37.5 && lng >= 68 && lng <= 97.5;
+}
 /** No point for this long during a shift → "location not updated". */
 const STALE_MS = 20 * 60_000;
 const KEEP_DAYS = 30;
@@ -185,14 +213,37 @@ export class TrackingService {
 
   /** The client's saved home, else the pin from the staff request the placement filled. */
   private async homeOf(p: Pick<Placement, 'clientId' | 'metadata'>): Promise<Home | null> {
-    const c = await this.prisma.financeCustomer.findUnique({ where: { id: p.clientId }, select: { lat: true, lng: true } });
-    if (c?.lat != null && c?.lng != null) return { lat: Number(c.lat), lng: Number(c.lng), source: 'CLIENT' };
+    const c = await this.prisma.financeCustomer.findUnique({ where: { id: p.clientId }, select: { lat: true, lng: true, customerName: true } });
+    if (c?.lat != null && c?.lng != null) {
+      if (inIndia(Number(c.lat), Number(c.lng))) return { lat: Number(c.lat), lng: Number(c.lng), source: 'CLIENT' };
+      await this.flagBadHome(p, c.customerName ?? 'A client', Number(c.lat), Number(c.lng));
+    }
     const srId = meta(p).staff_request_id;
     if (typeof srId === 'string') {
       const sr = await this.prisma.staffRequest.findUnique({ where: { id: srId }, select: { lat: true, lng: true } }).catch(() => null);
-      if (sr?.lat != null && sr?.lng != null) return { lat: Number(sr.lat), lng: Number(sr.lng), source: 'STAFF_REQUEST' };
+      if (sr?.lat != null && sr?.lng != null && inIndia(Number(sr.lat), Number(sr.lng))) {
+        return { lat: Number(sr.lat), lng: Number(sr.lng), source: 'STAFF_REQUEST' };
+      }
     }
     return null;
+  }
+
+  /**
+   * WP4.3: a home pin that cannot be in India is not used for distance checks;
+   * the RM is told once a day to fix the client's pin.
+   */
+  private async flagBadHome(p: Pick<Placement, 'clientId' | 'metadata'>, name: string, lat: number, lng: number) {
+    const full = 'id' in p ? (p as Placement) : null;
+    if (!full?.id) return;
+    const today = istNow().date;
+    if (meta(full).home_pin_flagged === today) return;
+    await this.prisma.placement.update({
+      where: { id: full.id },
+      data: { metadata: { ...(meta(full) as object), home_pin_flagged: today } as Prisma.InputJsonObject },
+    }).catch(() => undefined);
+    await this.notify([full.rmId], 'Check the client\'s home pin',
+      `${name}: the saved home location (${lat.toFixed(3)}, ${lng.toFixed(3)}) is not in India, so check-in distances are not checked. Ask the family to pin their home again.`,
+      'HOME_PIN_INVALID', { placement_id: full.id, client_id: full.clientId });
   }
 
   /**
@@ -481,8 +532,8 @@ export class TrackingService {
       if (lateMin >= NO_SHOW_FAMILY_MIN && client?.userId && !(await this.alerted('STAFF_NO_SHOW_FAMILY', p.id, today))) {
         await this.notify(
           [client.userId],
-          `${firstName(p.staff.fullName)} has not arrived yet`,
-          `${firstName(p.staff.fullName)} has not checked in for the ${p.shiftStart} shift. Your Relationship Manager has been told and will contact you.`,
+          `${(p.staff.fullName ?? 'Your staff')} has not arrived yet`,
+          `${(p.staff.fullName ?? 'Your staff')} has not checked in for the ${p.shiftStart} shift. Your Relationship Manager has been told and will contact you.`,
           'STAFF_NO_SHOW_FAMILY',
           payload,
         );
@@ -703,7 +754,7 @@ export class TrackingService {
       const where = howFar(distance);
       await this.notify(
         [client?.userId],
-        `${firstName(staff.fullName)} checked in`,
+        `${(staff.fullName ?? 'Your staff')} checked in`,
         `Checked in at ${clock(shift.checkInAt ?? now)}${where ? ` · ${where}` : ''}`,
         'STAFF_CHECKED_IN',
         { placement_id: placement.id, staff_id: staff.id, shift_id: shift.id },
@@ -832,7 +883,7 @@ export class TrackingService {
       const client = (await this.clientsById([placement.clientId])).get(placement.clientId);
       await this.notify(
         [client?.userId],
-        `${firstName(staff.fullName)} checked out`,
+        `${(staff.fullName ?? 'Your staff')} checked out`,
         `Checked out at ${clock(now)} · ${duration(workedMs)}`,
         'STAFF_CHECKED_OUT',
         { placement_id: placement.id, staff_id: staff.id, shift_id: shift.id },
@@ -886,13 +937,19 @@ export class TrackingService {
     // Only points inside the shift, and at most one per MIN_GAP_MS.
     const last = await this.prisma.staffLocationPing.findFirst({ where: { shiftLogId: open.id }, orderBy: { recordedAt: 'desc' } });
     let prev = last?.recordedAt.getTime() ?? -Infinity;
+    // WP4.3: a point that needs an impossible speed from the last good one is a GPS jump.
+    let prevPoint: TimedPoint | null = last && inIndia(Number(last.lat), Number(last.lng)) ? { lat: Number(last.lat), lng: Number(last.lng), at: last.recordedAt } : null;
     const keep: typeof parsed = [];
     for (const p of parsed.sort((a, b) => a.at.getTime() - b.at.getTime())) {
       const t = p.at.getTime();
       if (t < from || t > now + 2 * 60_000) continue;
       if (t - prev < MIN_GAP_MS) continue;
+      // Not in India (or latitude and longitude swapped, which drew the "Arctic line"): not a real fix.
+      if (!inIndia(p.lat, p.lng)) continue;
+      if (prevPoint && isJump(prevPoint, p)) continue;
       keep.push(p);
       prev = t;
+      prevPoint = p;
     }
     if (keep.length) {
       await this.prisma.staffLocationPing.createMany({
@@ -929,7 +986,7 @@ export class TrackingService {
       const where = howFar(dist[0]);
       await this.notify(
         [client?.userId, placement.rmId ?? staff.assignedRmId],
-        `${firstName(staff.fullName)} is away from home`,
+        `${(staff.fullName ?? 'Your staff')} is away from home`,
         `${staff.fullName} is ${where} during the shift (${clock(lastTwo[0].recordedAt)}).`,
         'STAFF_AWAY_FROM_HOME',
         { placement_id: placement.id, staff_id: staff.id, shift_id: shift.id, distance_m: dist[0] },
@@ -974,13 +1031,18 @@ export class TrackingService {
       ?? await this.prisma.shiftLog.findFirst({ where: { staffId: p.staffId, placementId: p.id, shiftDate: day } });
     const home = await this.homeOf(p);
     const open = !!(shift?.checkInAt && !shift.checkOutAt);
-    const last = open ? await this.prisma.staffLocationPing.findFirst({ where: { shiftLogId: shift!.id }, orderBy: { recordedAt: 'desc' } }) : null;
+    const latest = open ? await this.prisma.staffLocationPing.findFirst({ where: { shiftLogId: shift!.id }, orderBy: { recordedAt: 'desc' } }) : null;
+    // An old swapped or foreign point is never shown as where the staff is.
+    const last = latest && inIndia(Number(latest.lat), Number(latest.lng)) ? latest : null;
     const pt = last
-      ? { lat: Number(last.lat), lng: Number(last.lng), at: last.recordedAt, accuracy_m: last.accuracyM }
+      ? { lat: Number(last.lat), lng: Number(last.lng), at: last.recordedAt, accuracy_m: last.accuracyM, battery_pct: last.batteryPct }
       : open && shift?.checkInLat != null && shift.checkInLng != null
-        ? { lat: Number(shift.checkInLat), lng: Number(shift.checkInLng), at: shift.checkInAt!, accuracy_m: null }
+        ? { lat: Number(shift.checkInLat), lng: Number(shift.checkInLng), at: shift.checkInAt!, accuracy_m: null, battery_pct: null }
         : null;
     const d = pt && home ? metersBetween(pt, home) : null;
+    // WP4.3: once updates stop, the last point is history: say when it was, not "at home".
+    const stale = !!pt && Date.now() - pt.at.getTime() > STALE_MS;
+    const seen = pt ? pt.at.toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit' }) : null;
     return {
       shift,
       home,
@@ -992,9 +1054,10 @@ export class TrackingService {
             lng: pt.lng,
             accuracy_m: pt.accuracy_m,
             distance_m: d,
-            at_home: d === null ? null : d <= FAR_METERS,
-            label: howFar(d),
-            stale: Date.now() - pt.at.getTime() > STALE_MS,
+            at_home: stale || d === null ? null : d <= FAR_METERS,
+            label: stale ? `Last seen ${seen}` : howFar(d),
+            stale,
+            battery_pct: pt.battery_pct ?? null,
           }
         : null,
     };
@@ -1057,8 +1120,17 @@ export class TrackingService {
     if (Date.parse(to) - Date.parse(from) > 92 * 86_400_000) throw new BadRequestException('Ask for at most 3 months at a time.');
     const placements = await this.prisma.placement.findMany({
       where: { clientId: customer.id, ...(q.staff_id ? { staffId: q.staff_id } : {}) },
-      select: { id: true, staffId: true, placementType: true },
+      select: { id: true, staffId: true, placementType: true, shiftStart: true },
     });
+    // WP4.3: a check-in more than 15 minutes after the shift start is LATE, not "on time".
+    const startOf = new Map(placements.map((p) => [p.id, p.shiftStart]));
+    const lateBy = (s: { placementId: string | null; checkInAt: Date | null }) => {
+      const start = s.placementId ? startOf.get(s.placementId) : null;
+      if (!start || !s.checkInAt || !/^\d{2}:\d{2}/.test(start)) return null;
+      const ist = new Date(s.checkInAt.getTime() + 330 * 60_000);
+      const m = ist.getUTCHours() * 60 + ist.getUTCMinutes() - (Number(start.slice(0, 2)) * 60 + Number(start.slice(3, 5)));
+      return m > 15 && m < 12 * 60 ? m : null;
+    };
     const shifts = placements.length
       ? await this.prisma.shiftLog.findMany({
           where: { placementId: { in: placements.map((p) => p.id) }, shiftDate: { gte: dbDate(from), lte: dbDate(to) } },
@@ -1076,7 +1148,8 @@ export class TrackingService {
         staff_id: s.staffId,
         staff_name: s.staff.fullName,
         placement_id: s.placementId,
-        status: s.checkInAt && s.status !== 'REJECTED' ? 'PRESENT' : 'ABSENT',
+        status: s.checkInAt && s.status !== 'REJECTED' ? (lateBy(s) ? 'LATE' : 'PRESENT') : 'ABSENT',
+        late_by_min: s.checkInAt && s.status !== 'REJECTED' ? lateBy(s) : null,
         checkIn: s.checkInAt?.toISOString() ?? null,
         checkOut: s.checkOutAt?.toISOString() ?? null,
         worked: s.checkInAt && s.checkOutAt ? duration(workedMsOf(s)) : null,
@@ -1110,7 +1183,9 @@ export class TrackingService {
       // Never shown outside the shift.
       last: open ? v.last : null,
       home: v.home ? { lat: v.home.lat, lng: v.home.lng } : null,
-      trail: trail.map((t) => ({ at: t.recordedAt.toISOString(), lat: Number(t.lat), lng: Number(t.lng) })),
+      // Older pings may still hold GPS jumps: the map never draws them.
+      trail: withoutJumps(trail.map((t) => ({ at: t.recordedAt, lat: Number(t.lat), lng: Number(t.lng) })).filter((t) => inIndia(t.lat, t.lng)))
+        .map((t) => ({ at: t.at.toISOString(), lat: t.lat, lng: t.lng })),
       far_meters: FAR_METERS,
       next_refresh_sec: open ? 60 : null,
     };

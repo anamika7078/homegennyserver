@@ -306,7 +306,7 @@ export class PeriodApprovalService {
       });
       if (who.via === 'RM_ON_BEHALF') {
         await this.notify([p.client_user], 'Attendance approved for you',
-          `Your RM approved ${firstName(p.staff_name)}'s attendance for ${periodLabel(r)} on your behalf: ${who.note}`,
+          `Your RM approved ${(p.staff_name ?? 'your staff')}'s attendance for ${periodLabel(r)} on your behalf: ${who.note}`,
           'ATTENDANCE_APPROVED_BY_RM', { placement_id: p.placement_id, period: r.type, from: r.from });
       }
     }
@@ -350,7 +350,7 @@ export class PeriodApprovalService {
     for (const p of waiting) if (p.client_user) byClient.set(p.client_user, [...(byClient.get(p.client_user) ?? []), p]);
     const what = r.type === 'WEEK' ? 'week' : 'month';
     for (const [userId, list] of byClient) {
-      const names = list.map((p) => firstName(p.staff_name)).join(', ');
+      const names = list.map((p) => (p.staff_name ?? 'staff')).join(', ');
       await this.notify([userId],
         template === 'ATTENDANCE_APPROVAL_REMINDER' ? `Reminder: approve ${periodLabel(r)}` : `Approve attendance — ${periodLabel(r)}`,
         `${names}: check the ${what}'s attendance and tap Approve.${r.type === 'MONTH' ? ' The invoice is made after you approve.' : ''}`,

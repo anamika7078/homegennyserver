@@ -379,6 +379,8 @@ export class SnapshotService {
           staff: {
             id: p.staff.id,
             first_name: name,
+            // WP4.3: cards show the full name.
+            full_name: p.staff.fullName,
             series: mapSeriesToShort(p.staff.series),
             series_label: p.staff.series ? SERIES_LABEL[p.staff.series] ?? p.staff.series : null,
             photo_url: `/client/staff/${p.staff.id}/photo`,

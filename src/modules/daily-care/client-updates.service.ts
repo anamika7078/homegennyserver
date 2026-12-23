@@ -1,4 +1,5 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { jobTitleFor } from '../../common/finance/service-lines.util';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { Prisma, StaffSeries } from '@prisma/client';
 import PDFDocument = require('pdfkit');
@@ -318,6 +319,16 @@ export class ClientUpdatesService {
     const meals = isCook
       ? await this.prisma.mealLog.findMany({ where: { placementId, mealDate: { gte: dbDate(start), lte: dbDate(end) } }, include: { feedback: true } })
       : [];
+    // WP4.3: the month's tasks in numbers, with how many carry photos.
+    const monthTasks = isCare
+      ? await this.prisma.careTask.findMany({
+          where: { placementId, taskDate: { gte: dbDate(start), lte: dbDate(end) } },
+          select: { status: true, flags: true, photoFileIds: true, reviewStatus: true },
+        })
+      : [];
+    const flagged = monthTasks.filter((t) => (Array.isArray(t.flags) ? (t.flags as string[]) : []).some((f) => f !== 'MISSED')).length;
+    const withPhoto = monthTasks.filter((t) => Array.isArray(t.photoFileIds) && (t.photoFileIds as unknown[]).length > 0);
+    const photos = withPhoto.reduce((n, t) => n + (t.photoFileIds as unknown[]).length, 0);
     const ins = await this.prisma.clientInstruction.findMany({ where: { placementId, createdAt: { gte: new Date(`${start}T00:00:00+05:30`), lte: new Date(`${end}T23:59:59+05:30`) } }, select: { status: true } });
 
     const buffer = await new Promise<Buffer>((resolve, reject) => {
@@ -334,7 +345,7 @@ export class ClientUpdatesService {
       doc.fontSize(10).fillColor('#555').text(`${m} · generated ${istNow().date}`);
       h('Household');
       kv('Client', ctx.client.customerName);
-      kv('Staff', `${ctx.staff.fullName} (${ctx.staff.series.replace(/_/g, ' ').toLowerCase()})`);
+      kv('Staff', `${ctx.staff.fullName} (${jobTitleFor(ctx.staff.series)})`);
       kv('Placement status', ctx.placement.status);
 
       if (isCare) {
@@ -342,6 +353,13 @@ export class ClientUpdatesService {
         kv('Medicine adherence', care?.medication_adherence_pct !== null && care?.medication_adherence_pct !== undefined ? `${care.medication_adherence_pct}%` : 'no doses due');
         kv('Missed doses', care?.missed_doses ?? 0);
         kv('Days with a checklist', care?.days.length ?? 0);
+        h('Tasks this month');
+        kv('Scheduled', monthTasks.length);
+        kv('Done', monthTasks.filter((t) => t.status === 'DONE' && t.reviewStatus !== 'REJECTED').length);
+        kv('Missed', monthTasks.filter((t) => t.status === 'MISSED' || t.reviewStatus === 'REJECTED').length);
+        kv('Skipped', monthTasks.filter((t) => t.status === 'SKIPPED').length);
+        kv('Flagged (late, away from home or partial proof)', flagged);
+        kv('Photos taken', `${photos} on ${withPhoto.length} task(s)`);
         kv('Daily reports filled', reports);
         const vit = care?.vitals ?? [];
         h(`Readings (${vit.length})`);

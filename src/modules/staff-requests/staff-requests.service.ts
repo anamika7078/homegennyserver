@@ -5,6 +5,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { jobTitleFor } from '../../common/finance/service-lines.util';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { AuditAction, Prisma, StaffRequest, StaffSeries } from '@prisma/client';
 import { FinanceCustomerService } from '../finance/customer/customer.service';
@@ -568,7 +569,8 @@ export class StaffRequestsService {
     });
 
     await this.log(actorId, row, 'created', { source: data.source, rm_id: rmId });
-    const what = `${mapSeriesToShort(row.series)} ×${row.headcount}`;
+    // WP4.3: service types in words ("Cook × 1", not "CK ×1").
+    const what = `${jobTitleFor(row.series)} × ${row.headcount}`;
     if (rmId && rmId !== actorId) {
       await this.notify([rmId], 'New staff request', `${row.requestNo}: ${what} — please shortlist staff.`, 'STAFF_REQUEST_ASSIGNED', { request_id: row.id });
     } else if (!rmId) {
