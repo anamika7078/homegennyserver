@@ -832,7 +832,8 @@ export class TrackingService {
             ? `Checked in at ${clock(now)} without signal. Your RM will review this check-in.`
             : 'Your location could not be read. Your RM will review this check-in.'
         : null,
-      timestamp: shift.checkInAt?.toISOString(),
+      // This visit's own time (a second visit of the day, or one sent late offline).
+      timestamp: already ? shift.checkInAt?.toISOString() : now.toISOString(),
       location_interval_sec: LOCATION_INTERVAL_SEC,
     };
   }

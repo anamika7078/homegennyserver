@@ -29,8 +29,10 @@ const care = { patient_age: 70, mobility: 'WALKING', conditions: [] };
   check('19:30 walk inside the shift is accepted', r.status < 300, `${r.status} ${msg(r)}`);
   if (r.body?.id) made.push(r.body.id);
 
+  // The app on phones today has no end date field, so the server still takes it (the new app always sends one).
   r = await req('POST', '/client/staff-requests', { token: fam, body: { ...base, series: 'UC', visit_type: 'REGULAR', placement_type: 'TEMPORARY', shift_hours: 3, requirements: care } });
-  check('Hourly staff without an end date is refused', r.status === 400 && /end date/.test(msg(r)), `${r.status} ${msg(r)}`);
+  check('Hourly staff without an end date still works for the old app', r.status < 300, `${r.status} ${msg(r)}`);
+  if (r.body?.id) made.push(r.body.id);
 
   r = await req('POST', '/client/staff-requests', { token: fam, body: { ...base, series: 'UC', visit_type: 'REGULAR', placement_type: 'TEMPORARY', shift_hours: 3, end_date: ist(1), requirements: care } });
   check('End date before start is refused', r.status === 400 && /before the start/.test(msg(r)), `${r.status} ${msg(r)}`);

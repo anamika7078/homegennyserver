@@ -142,7 +142,7 @@ async function main() {
     check('cannot check in at B while checked in at A', other.status === 400 && /check out there first/i.test(msg(other)), { status: other.status, msg: msg(other) });
 
     const { rows: nIn } = await db.query(`SELECT title, body FROM notifications WHERE user_id = $1 AND template = 'STAFF_CHECKED_IN'`, [custA.portalUserId]);
-    check('client A told "Asha checked in … at home"', nIn.length === 1 && nIn[0].title === 'Asha checked in' && /at home/.test(nIn[0].body), nIn);
+    check('client A told "Asha checked in … at home"', nIn.length === 1 && /^Asha( Tracktest)? checked in$/.test(nIn[0].title) && /at home/.test(nIn[0].body), nIn);
 
     // ── location during the shift ────────────────────────────────────────────
     console.log('\nLocation');

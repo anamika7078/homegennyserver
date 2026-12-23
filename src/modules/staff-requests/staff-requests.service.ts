@@ -155,11 +155,12 @@ export class StaffRequestsService {
       throw new BadRequestException('lat/lng are not a real location.');
     }
 
-    // WP4.2: hourly regular staff are booked until a date (R54).
+    // WP4.2: hourly regular staff are booked until a date (R54). The new app
+    // always asks for it; it stays optional here so a booking from the app
+    // already on phones (which has no end date field) still goes through.
     let endDate: string | null = null;
-    if (visitType === 'REGULAR' && placementType === 'TEMPORARY') {
-      const end = dateOnly(body.end_date, 'end_date');
-      if (!end) throw new BadRequestException('Please choose until when you need hourly staff (end date).');
+    const end = visitType === 'REGULAR' && placementType === 'TEMPORARY' ? dateOnly(body.end_date, 'end_date') : null;
+    if (end) {
       const iso = end.toISOString().slice(0, 10);
       const start = startDate.toISOString().slice(0, 10);
       if (iso < start) throw new BadRequestException('The end date cannot be before the start date.');
