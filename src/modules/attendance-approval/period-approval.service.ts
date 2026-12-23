@@ -24,7 +24,7 @@ interface PlacementRow {
 }
 
 const SERIES_LABEL: Record<string, string> = {
-  UNSKILLED_CARE: 'Caretaker',
+  UNSKILLED_CARE: 'Unskilled Caretaker', // D8 (WP3.12): one job title
   SKILLED_CARE: 'Skilled Caretaker',
   COOK: 'Cook',
   MAID: 'Maid',

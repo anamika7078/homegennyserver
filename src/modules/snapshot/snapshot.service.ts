@@ -39,7 +39,7 @@ const REPORT_DUE_MIN = 20 * 60;
 const ACTIVE = ['TRIAL', 'CONFIRMED'] as const;
 const CARE = new Set<StaffSeries>([StaffSeries.UNSKILLED_CARE, StaffSeries.SKILLED_CARE]);
 const SERIES_LABEL: Record<string, string> = {
-  UNSKILLED_CARE: 'Caretaker',
+  UNSKILLED_CARE: 'Unskilled Caretaker', // D8 (WP3.12): one job title
   SKILLED_CARE: 'Skilled Caretaker',
   COOK: 'Cook',
   MAID: 'Maid',
