@@ -137,7 +137,12 @@ function istMinutesOf(d: Date): number {
   return x.getUTCHours() * 60 + x.getUTCMinutes();
 }
 /** Why a check-in or check-out waits for the RM: away from the house (D1) or no location (D2). */
-type Hold = 'FAR' | 'NO_LOCATION' | null;
+/** LATE_SYNC (WP4.6): made offline on the phone and sent later; the RM checks it. */
+type Hold = 'FAR' | 'NO_LOCATION' | 'LATE_SYNC' | null;
+/** A phone-time check-in this much older than now counts as sent late. */
+const LATE_SYNC_MS = 2 * 60_000;
+/** The oldest offline check-in the server takes; older ones the RM marks by hand. */
+const MAX_OFFLINE_MS = 12 * 3_600_000;
 function holdOf(point: Point | null, distance: number | null): Hold {
   if (!point) return 'NO_LOCATION';
   return distance !== null && distance > FAR_METERS ? 'FAR' : null;
@@ -678,8 +683,23 @@ export class TrackingService {
 
     const home = await this.homeOf(placement);
     const distance = point && home ? metersBetween(point, home) : null;
-    const hold = holdOf(point, distance);
-    const now = new Date();
+    // WP4.6: a check-in made with no signal carries the phone's own time.
+    // Within 12 hours (and today) it keeps that time; the RM reviews it.
+    let now = new Date();
+    let lateSync = false;
+    if (body.recorded_at) {
+      const at = new Date(String(body.recorded_at));
+      if (Number.isNaN(at.getTime())) throw new BadRequestException('recorded_at must be an ISO date-time.');
+      if (at.getTime() > Date.now() + LATE_SYNC_MS) throw new BadRequestException('The phone\'s clock is ahead. Set the right time and check in again.');
+      if (Date.now() - at.getTime() > MAX_OFFLINE_MS || new Date(at.getTime() + 330 * 60_000).toISOString().slice(0, 10) !== today) {
+        throw new BadRequestException('This offline check-in is too old to send. Ask your RM to mark the day.');
+      }
+      if (Date.now() - at.getTime() > LATE_SYNC_MS) {
+        now = at;
+        lateSync = true;
+      }
+    }
+    const hold: Hold = holdOf(point, distance) ?? (lateSync ? 'LATE_SYNC' : null);
 
     let shift: ShiftLog;
     let already = false;
@@ -697,6 +717,7 @@ export class TrackingService {
         in: now.toISOString(), out: null,
         in_lat: point?.lat ?? null, in_lng: point?.lng ?? null,
         in_distance_m: distance, in_hold: hold, in_selfie_id: selfieId,
+        ...(lateSync ? { in_synced_at: new Date().toISOString() } : {}),
       };
       const metaPatch = { check_in_distance_m: distance, check_in_hold: hold, check_in_selfie_id: selfieId, visits: [visit] } as unknown as Prisma.InputJsonObject;
       if (existing?.checkInAt) {
@@ -763,11 +784,13 @@ export class TrackingService {
         // The RM is told in both cases (today nobody was told when the location was missing).
         await this.notify(
           [placement.rmId ?? staff.assignedRmId],
-          hold === 'FAR' ? 'Check-in away from home: review it' : 'Check-in without location: review it',
+          hold === 'FAR' ? 'Check-in away from home: review it' : hold === 'LATE_SYNC' ? 'Offline check-in sent late: review it' : 'Check-in without location: review it',
           hold === 'FAR'
             ? `${staff.fullName} checked in ${howFar(distance)} at ${client?.customerName ?? 'the client'}. Approve or reject it under Shifts.`
-            : `${staff.fullName} checked in at ${client?.customerName ?? 'the client'} without a location. Approve or reject it under Shifts.`,
-          hold === 'FAR' ? 'STAFF_CHECKIN_FAR' : 'STAFF_CHECKIN_NO_LOCATION',
+            : hold === 'LATE_SYNC'
+              ? `${staff.fullName} checked in at ${client?.customerName ?? 'the client'} at ${clock(now)} with no signal; it reached us at ${clock(new Date())}. Approve or reject it under Shifts.`
+              : `${staff.fullName} checked in at ${client?.customerName ?? 'the client'} without a location. Approve or reject it under Shifts.`,
+          hold === 'FAR' ? 'STAFF_CHECKIN_FAR' : hold === 'LATE_SYNC' ? 'STAFF_CHECKIN_LATE_SYNC' : 'STAFF_CHECKIN_NO_LOCATION',
           { placement_id: placement.id, staff_id: staff.id, shift_id: shift.id, distance_m: distance },
         );
       }
@@ -805,7 +828,9 @@ export class TrackingService {
       review_message: shift.status === 'PENDING'
         ? hold === 'FAR' || (already && visitsOf(shift).at(-1)?.in_hold === 'FAR')
           ? `You are ${howFar(distance) ?? 'away from the house'}. Your RM will review this check-in.`
-          : 'Your location could not be read. Your RM will review this check-in.'
+          : hold === 'LATE_SYNC'
+            ? `Checked in at ${clock(now)} without signal. Your RM will review this check-in.`
+            : 'Your location could not be read. Your RM will review this check-in.'
         : null,
       timestamp: shift.checkInAt?.toISOString(),
       location_interval_sec: LOCATION_INTERVAL_SEC,
