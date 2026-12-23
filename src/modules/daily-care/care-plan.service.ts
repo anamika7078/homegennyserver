@@ -1202,6 +1202,10 @@ export class CarePlanService {
       ? (body.meals as Record<string, unknown>[]).map((m) => ({ meal: s(m.meal).toUpperCase(), description: s(m.description), quantity: s(m.quantity) || undefined }))
       : [];
     const fluid = optNum(body.fluid_intake_ml, 'fluid_intake_ml');
+    // WP4.4: no negative or impossible amounts (the app checks too).
+    if (fluid !== undefined && (fluid < 0 || fluid > 10_000)) {
+      throw new BadRequestException('Fluid intake must be between 0 and 10,000 ml.');
+    }
     const data = {
       staffId: ctx.staff.id,
       meals: meals as Prisma.InputJsonValue,

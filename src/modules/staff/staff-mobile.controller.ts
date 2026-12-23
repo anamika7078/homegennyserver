@@ -416,12 +416,21 @@ export class StaffMobileController {
       : [];
     const dayOf = (s: { placementId: string | null; shiftDate: Date }) =>
       days.find((d) => d.attendanceDate.getTime() === s.shiftDate.getTime() && (!s.placementId || d.placementId === s.placementId));
+    // WP4.4: a staff member working at several homes sees which house each entry is for.
+    const pids = [...new Set(shifts.map((s) => s.placementId).filter(Boolean))] as string[];
+    const pls = pids.length ? await this.prisma.placement.findMany({ where: { id: { in: pids } }, select: { id: true, clientId: true } }) : [];
+    const custs = pls.length
+      ? await this.prisma.financeCustomer.findMany({ where: { id: { in: [...new Set(pls.map((p) => p.clientId))] } }, select: { id: true, customerName: true } })
+      : [];
+    const houseOf = new Map(pls.map((p) => [p.id, custs.find((c) => c.id === p.clientId)?.customerName ?? null]));
 
     return {
       history: shifts.map((s) => {
         const d = dayOf(s);
         return {
           date: s.shiftDate.toISOString().slice(0, 10),
+          placement_id: s.placementId,
+          house: s.placementId ? houseOf.get(s.placementId) ?? null : null,
           check_in: s.checkInAt?.toISOString() ?? null,
           check_out: s.checkOutAt?.toISOString() ?? null,
           status: s.checkInAt && s.checkOutAt ? 'present' : s.checkInAt ? 'in_progress' : 'absent',
@@ -818,7 +827,7 @@ export class StaffMobileController {
     const rows = await this.prisma.videoCertification.findMany({
       where: { staffId: staff.id },
       orderBy: { createdAt: 'desc' },
-      select: { id: true, promptKey: true, reviewStatus: true, attemptNumber: true, createdAt: true },
+      select: { id: true, promptKey: true, reviewStatus: true, attemptNumber: true, createdAt: true, reviewNotes: true },
     });
 
     const seriesShort = (staff.series && STAFF_SERIES_SHORT[staff.series]) || 'MAID';
@@ -830,6 +839,8 @@ export class StaffMobileController {
     return {
       required,
       approved,
+      // WP4.4: Home counts what the staff member has sent, not only what is approved.
+      submitted: new Set(rows.map((r) => r.promptKey)).size,
       complete: approved >= required,
       submissions: rows.map((r) => ({
         id: r.id,
@@ -837,6 +848,8 @@ export class StaffMobileController {
         reviewStatus: r.reviewStatus,
         attempt: r.attemptNumber,
         submittedAt: r.createdAt,
+        // WP4.4: the trainer's reason, shown on a rejected video.
+        reviewNote: r.reviewStatus === 'REJECTED' ? r.reviewNotes ?? null : null,
       })),
       recordAt: '/video-cert',
     };
