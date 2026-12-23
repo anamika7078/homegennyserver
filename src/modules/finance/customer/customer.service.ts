@@ -678,14 +678,21 @@ export class FinanceCustomerService implements OnModuleInit {
         dto.gstn?.trim().toUpperCase() || null,
       ],
     );
-    // The primary branch was made with the customer and has no address of its own yet.
+    // The primary branch follows the customer's own address (WP4.3: a family
+    // that moved kept the old address on the branch, and so on the invoice).
+    // A field Finance set differently on the branch is left alone: only an
+    // empty one, or one still equal to the customer's old value, moves.
     await this.dataSource.query(
       `UPDATE finance_customer_branches SET
-         address = COALESCE(address, $3), city = COALESCE(city, $4),
-         state = COALESCE(state, $5), pincode = COALESCE(pincode, $6), updated_at = now()
+         address = CASE WHEN address IS NULL OR address = $7 THEN COALESCE($3, address) ELSE address END,
+         city    = CASE WHEN city    IS NULL OR city    = $8 THEN COALESCE($4, city)    ELSE city    END,
+         state   = CASE WHEN state   IS NULL OR state   = $9 THEN COALESCE($5, state)   ELSE state   END,
+         pincode = CASE WHEN pincode IS NULL OR pincode = $10 THEN COALESCE($6, pincode) ELSE pincode END,
+         updated_at = now()
        WHERE customer_id = $1 AND unit_code = $2`,
       [customerId, existing.unit_code, dto.address?.trim() || null, dto.city?.trim() || null,
-       dto.state?.trim() || null, dto.pincode?.trim() || null],
+       dto.state?.trim() || null, dto.pincode?.trim() || null,
+       existing.address ?? null, existing.city ?? null, existing.state ?? null, existing.pincode ?? null],
     );
 
     if (name && meta.unit_code_provisional === true) {
