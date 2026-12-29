@@ -123,7 +123,9 @@ async function main() {
     const uc = await staffWithLogin('UNSKILLED_CARE', 'Uma Helper', 2);
     const ck = await staffWithLogin('COOK', 'Ramu Cook', 3);
     const pSC = await place(sc.staffId, cust.customerId);
-    const pUC = await place(uc.staffId, cust.customerId);
+    // The UC works in another home with no Skilled Caretaker: since one plan per home
+    // (CARE_ROUTINES_PLAN R1), a UC in a home with an SC may carry medicines.
+    const pUC = await place(uc.staffId, other.customerId);
     const pCK = await place(ck.staffId, cust.customerId);
 
     const clientT = await login(cust.phone, cust.password);
@@ -157,13 +159,14 @@ async function main() {
     check('client can download it (image/png)', fileRes.status === 200 && fileRes.headers.get('content-type') === 'image/png', fileRes.status);
     const otherFile = await raw('GET', `/care-files/${rx.body?.id}`, { token: otherT });
     check("another client can't", otherFile.status === 404, otherFile.status);
-    const otherRx = await upload(clientT, pCK, 'PRESCRIPTION', PNG, 'image/png', 'rx2.png');
+    // A prescription of another home (any placement of this home is fine since R1).
+    const otherRx = await upload(otherT, pUC, 'PRESCRIPTION', PNG, 'image/png', 'rx2.png');
 
     // ── care plan ────────────────────────────────────────────────────────────
     console.log('\nCare plan');
-    const ucPlan = await req('PUT', `/care/placements/${pUC}/plan`, { token: clientT, body: { medications: [{ name: 'Crocin', dose: '1 tablet', times: ['09:00'] }] } });
+    const ucPlan = await req('PUT', `/care/placements/${pUC}/plan`, { token: otherT, body: { medications: [{ name: 'Crocin', dose: '1 tablet', times: ['09:00'] }] } });
     check('UC placement: medicines refused (scope)', ucPlan.status === 400 && /Unskilled Caretaker/i.test(msg(ucPlan)), msg(ucPlan));
-    const ucOk = await req('PUT', `/care/placements/${pUC}/plan`, { token: clientT, body: { activities: [{ type: 'WALK', times: ['18:00'] }], dos: 'Keep him company' } });
+    const ucOk = await req('PUT', `/care/placements/${pUC}/plan`, { token: otherT, body: { activities: [{ type: 'WALK', times: ['18:00'] }], dos: 'Keep him company' } });
     check('UC placement: activities-only plan is fine', ok2xx(ucOk), msg(ucOk));
     const cookPlan = await req('PUT', `/care/placements/${pCK}/plan`, { token: clientT, body: { dos: 'x' } });
     check('cook placement has no care plan', cookPlan.status === 400, cookPlan.status);

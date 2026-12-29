@@ -84,6 +84,7 @@ const STEPS = [
             deleted_at  TIMESTAMPTZ
           )`,
   },
+  { label: 'care_item_remarks.read_by', sql: `ALTER TABLE care_item_remarks ADD COLUMN IF NOT EXISTS read_by JSONB NOT NULL DEFAULT '[]'::jsonb` },
   { label: 'idx care_item_remarks by item', sql: `CREATE INDEX IF NOT EXISTS idx_care_item_remarks_item ON care_item_remarks (client_id, item_type, item_id)` },
   {
     label: 'care_handovers',

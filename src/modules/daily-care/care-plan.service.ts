@@ -26,6 +26,7 @@ import { CareSettingsService, Window } from './care-settings.service';
 import { NIGHT_SLOTS, Rule, computeWindow, coversNight, istInstant, mergeFlags, missingProof, proofTypeOf, tagWords, windowOf, withOverrides } from './proof-rules';
 import { MEALS, foodChart } from './cook.service';
 import { PushService } from '../push/push.service';
+import { RemarkDto, RemarksService } from './remarks.service';
 import {
   DEFAULT_BOUNDS,
   HomeCaregiver,
@@ -189,6 +190,7 @@ export class CarePlanService {
     private readonly events: CareEventsService,
     private readonly settings: CareSettingsService,
     private readonly push: PushService,
+    private readonly remarks: RemarksService,
   ) {}
 
   // ── Plan ──────────────────────────────────────────────────────────────────
@@ -578,7 +580,12 @@ export class CarePlanService {
       placement_id: placementId,
       staff: { id: ctx.staff.id, name: ctx.staff.fullName, series: ctx.staff.series },
       client: { id: ctx.client.id, name: ctx.client.customerName },
-      plan: active ? { ...(await this.planDtoWithSections(active)), created_by_name: active.createdBy ? editors.get(active.createdBy) ?? null : null } : null,
+      plan: active
+        ? {
+            ...(await this.planDtoWithSections(active, await this.remarks.forHome(ctx.client.id, { userId: user.id, role: ctx.role, staffId: ctx.role === 'STAFF' ? ctx.staff.id : undefined }))),
+            created_by_name: active.createdBy ? editors.get(active.createdBy) ?? null : null,
+          }
+        : null,
       staff_acknowledged_at: ack?.acknowledged_at ?? null,
       // Everyone looking after this home; the plan is shared by all of them (R1).
       home: ctx.role === 'STAFF' ? undefined : await this.homeSummary(ctx.client.id),
@@ -617,15 +624,17 @@ export class CarePlanService {
   }
 
   /** The plan with each item's times placed in Day or Night (R2), for the editors and the staff plan screen. */
-  async planDtoWithSections(p: CarePlan) {
+  async planDtoWithSections(p: CarePlan, remarks?: Map<string, RemarkDto[]>) {
     const b = await this.bounds();
     const slots = (x: PlanItem) => x.times.map((t) => ({ time: t, section: sectionOf(x, t, b), set_by_hand: !!x.sections?.[t] }));
+    // Remarks under each item (R3); only when the caller loaded them.
+    const rem = (type: string, id: string) => (remarks ? { remarks: remarks.get(`${type}|${id}`) ?? [] } : {});
     const dto = this.planDto(p);
     return {
       ...dto,
-      medications: (p.medications as Med[]).map((m) => ({ ...m, slots: slots(m) })),
-      vitals: (dto.vitals as (Vital & { label?: string })[]).map((v) => ({ ...v, slots: slots(v) })),
-      activities: (p.activities as Activity[]).map((a) => ({ ...a, slots: slots(a) })),
+      medications: (p.medications as Med[]).map((m) => ({ ...m, slots: slots(m), ...rem('MEDICATION', m.id) })),
+      vitals: (dto.vitals as (Vital & { label?: string })[]).map((v) => ({ ...v, slots: slots(v), ...rem('VITAL', v.id) })),
+      activities: (p.activities as Activity[]).map((a) => ({ ...a, slots: slots(a), ...rem('ACTIVITY', a.id) })),
       section_bounds: b,
     };
   }
@@ -655,6 +664,22 @@ export class CarePlanService {
       await this.writeVersion(octx, parsed, oprev ? ochanges : changes, user.id, ctx.role, { notifyClient: false });
     }
     return this.getPlan(user, placementId);
+  }
+
+  /**
+   * A routine's items (R4), checked with the care plan's own rules: checks,
+   * activities, dos/don'ts and night checks. Never medicines (D5).
+   */
+  async parseRoutineItems(items: Record<string, unknown>) {
+    if (Array.isArray(items?.medications) && items.medications.length) {
+      throw new BadRequestException('A routine cannot hold medicines: they come from the doctor, and the family adds them to their own plan.');
+    }
+    const parsed = await this.parsePlan(
+      { series: StaffSeries.SKILLED_CARE, placementId: null },
+      { vitals: items?.vitals ?? [], activities: items?.activities ?? [], dos: items?.dos, donts: items?.donts, ...(has(items ?? {}, 'night_checks') ? { night_checks: items.night_checks } : {}) },
+      null,
+    );
+    return { vitals: parsed.vitals, activities: parsed.activities, dos: parsed.dos, donts: parsed.donts, night_checks: parsed.nightChecks };
   }
 
   /**
@@ -1210,6 +1235,9 @@ export class CarePlanService {
       ? await this.prisma.careFile.findMany({ where: { taskId: { in: tasks.map((t) => t.id) } }, select: { taskId: true, kind: true, tag: true } })
       : [];
     const filesOf = (id: string) => proofFiles.filter((f) => f.taskId === id);
+    // The item's remarks on each task card (R3).
+    const remarks = await this.remarks.forHome(ctx.client.id, { userId: user.id, role: ctx.role, staffId: ctx.role === 'STAFF' ? ctx.staff.id : undefined });
+    const remarksOf = (t: CareTask) => remarks.get(`${t.sourceType}|${t.sourceId}`) ?? [];
     const count = (st: string) => tasks.filter((t) => t.status === st).length;
     const due = tasks.filter((t) => t.status !== 'PENDING').length;
     const dueCounted = tasks.filter((t) => t.status !== 'PENDING' && t.reviewStatus !== 'EXCEPTION').length;
@@ -1236,7 +1264,7 @@ export class CarePlanService {
       section_bounds: await this.bounds(),
       ...(ctx.role !== 'STAFF' && d === istNow().date && !opts.skipHome ? { home: await this.homeSummary(ctx.client.id, d) } : {}),
       tasks: tasks.map((t) => {
-        const dto = this.taskDto(t, t.planId ? plans.get(t.planId) : null, { rules, files: filesOf(t.id) });
+        const dto = { ...this.taskDto(t, t.planId ? plans.get(t.planId) : null, { rules, files: filesOf(t.id) }), remarks: remarksOf(t) };
         // Proof the RM rejected is not shown to the family (QA R36, WP2.3).
         return ctx.role === 'CLIENT' ? { ...dto, review_note: null, ...(t.reviewStatus === 'REJECTED' ? { photo_file_ids: [] } : {}) } : dto;
       }),
@@ -1577,8 +1605,11 @@ export class CarePlanService {
         // Until acknowledged for today and the current version (POST /staff/care/allergy-ack).
         allergy_ack_required: !!fp && !foodAck,
         summary: day.summary,
+        sections: day.sections,
         tasks: day.tasks,
         report: day.report,
+        // Remarks from the family / office not yet marked read (R3).
+        unread_remarks: (await this.remarks.list(user, placement.id)).unread,
       });
     }
     return { date: istNow().date, placements: out };

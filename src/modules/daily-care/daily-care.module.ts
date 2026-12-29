@@ -16,10 +16,15 @@ import { ProofService } from './proof.service';
 import { ReviewService } from './review.service';
 import { ScoreService } from './score.service';
 import { AuditReportService } from './audit-report.service';
+import { RemarksService } from './remarks.service';
+import { RoutinesService } from './routines.service';
 import {
   AdminCareSettingsController,
   AdminCareScoresController,
   CareFilesController,
+  CareRemarksController,
+  CareRoutinesController,
+  AdminCareRoutinesController,
   ClientCareController,
   DishesController,
   RmCheckinsController,
@@ -31,8 +36,8 @@ import {
 /** Phases C–E of docs/CLIENT_REQUESTS_AND_DAILY_CARE_PLAN.md, and CARE_PROOF_PLAN.md. */
 @Module({
   imports: [RightToRefuseModule, PushModule, HealthModule],
-  controllers: [AdminCareSettingsController, AdminCareScoresController, PlacementCareController, CareFilesController, ClientCareController, StaffCareController, RmCareController, DishesController, RmCheckinsController],
-  providers: [CareAccessService, CareFilesService, CarePlanService, CookService, InstructionsService, ClientUpdatesService, MenuCatalogService, CheckinsService, CareSettingsService, CareEventsService, ProofService, ReviewService, ScoreService, AuditReportService],
+  controllers: [AdminCareSettingsController, AdminCareScoresController, PlacementCareController, CareRemarksController, CareRoutinesController, AdminCareRoutinesController, CareFilesController, ClientCareController, StaffCareController, RmCareController, DishesController, RmCheckinsController],
+  providers: [CareAccessService, CareFilesService, CarePlanService, CookService, InstructionsService, ClientUpdatesService, MenuCatalogService, CheckinsService, CareSettingsService, CareEventsService, ProofService, ReviewService, ScoreService, AuditReportService, RemarksService, RoutinesService],
   exports: [CareAccessService, CareFilesService, CookService, CarePlanService, CareSettingsService, CareEventsService, ProofService],
 })
 export class DailyCareModule {}

@@ -21,6 +21,8 @@ import { ReviewService } from './review.service';
 import { ScoreService } from './score.service';
 import { istNow, parseDate } from './care-access.service';
 import { AuditReportService } from './audit-report.service';
+import { RemarksService } from './remarks.service';
+import { RoutinesService } from './routines.service';
 
 type Req = { user: AuthUser };
 const ALL = [UserRole.CLIENT, UserRole.STAFF, UserRole.RM, UserRole.BM, UserRole.ADMIN];
@@ -44,7 +46,29 @@ export class PlacementCareController {
     private readonly proof: ProofService,
     private readonly score: ScoreService,
     private readonly auditReport: AuditReportService,
+    private readonly remarks: RemarksService,
+    private readonly routines: RoutinesService,
   ) {}
+
+  @Post('plan/routine-draft')
+  @ApiOperation({ summary: 'Family or office: the care plan with these routines added (R4) — NOT saved. Show it in the editor, let them change it, then PUT plan with the draft (it carries applied_routines).' })
+  @ApiBody({ schema: { type: 'object', example: { routine_ids: ['<routine id>'] } } })
+  routineDraft(@Req() req: Req, @Param('pid') pid: string, @Body() body: Record<string, unknown>) {
+    return this.routines.draft(req.user, pid, body);
+  }
+
+  @Get('remarks')
+  @ApiOperation({ summary: "Every remark on the home's care plan items, newest first (R3). Caregiver: is_new per remark + unread count; family/office: read_by." })
+  listRemarks(@Req() req: Req, @Param('pid') pid: string) {
+    return this.remarks.list(req.user, pid);
+  }
+
+  @Post('plan/items/:type/:itemId/remarks')
+  @ApiOperation({ summary: 'Family or RM/BM/Admin: add a remark under a plan item (type MEDICATION | VITAL | ACTIVITY, itemId = the item id in the plan). Caregivers are told; no new plan version.' })
+  @ApiBody({ schema: { type: 'object', example: { text: 'Give with warm water, not cold.' } } })
+  addRemark(@Req() req: Req, @Param('pid') pid: string, @Param('type') type: string, @Param('itemId') itemId: string, @Body() body: Record<string, unknown>) {
+    return this.remarks.add(req.user, pid, type, itemId, body);
+  }
 
   @Get('score')
   @ApiOperation({ summary: 'Completion score per day (D8: proven ÷ closed − exceptions) and the average — client and RM side' })
@@ -328,6 +352,97 @@ export class ClientCareController {
 }
 
 /** The staff app: today's work, and everything the family sent. */
+/** Ready-made routines the family and office can start a plan from (R4). Active ones only. */
+@ApiTags('Daily Care')
+@ApiBearerAuth()
+@Roles(UserRole.CLIENT, UserRole.RM, UserRole.BM, UserRole.ADMIN)
+@Controller({ path: 'care/routines', version: '1' })
+export class CareRoutinesController {
+  constructor(private readonly routines: RoutinesService) {}
+
+  @Get()
+  @ApiOperation({ summary: 'Active routines with their checks and activities, for the "Add from a routine" picker' })
+  list() {
+    return this.routines.listActive();
+  }
+}
+
+/** Admin: the routine library (R4). Every save is a new version; plans built from a routine are never changed by it. */
+@ApiTags('Daily Care')
+@ApiBearerAuth()
+@Roles(UserRole.ADMIN)
+@Controller({ path: 'admin/care-routines', version: '1' })
+export class AdminCareRoutinesController {
+  constructor(private readonly routines: RoutinesService) {}
+
+  @Get()
+  @ApiOperation({ summary: 'Every routine (active and draft) with how many homes use it' })
+  list() {
+    return this.routines.adminList();
+  }
+
+  @Get(':id')
+  @ApiOperation({ summary: 'One routine with its version history' })
+  get(@Param('id') id: string) {
+    return this.routines.adminGet(id);
+  }
+
+  @Post()
+  @ApiOperation({ summary: 'New routine: name, description, suits, items { vitals, activities, dos, donts, night_checks } (no medicines), active (default false)' })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      example: {
+        name: 'Diabetic elder', suits: 'Elderly with diabetes', active: false,
+        items: { vitals: [{ type: 'SUGAR_FASTING', times: ['07:30'] }], activities: [{ type: 'WALK', title: 'Evening walk', times: ['17:30'], duration_min: 20 }], dos: 'Check the feet daily' },
+      },
+    },
+  })
+  create(@Req() req: Req, @Body() body: Record<string, unknown>) {
+    return this.routines.create(req.user, body);
+  }
+
+  @Put(':id')
+  @ApiOperation({ summary: 'Change a routine (only the fields sent): a new version' })
+  update(@Req() req: Req, @Param('id') id: string, @Body() body: Record<string, unknown>) {
+    return this.routines.update(req.user, id, body);
+  }
+
+  @Post(':id/active')
+  @ApiOperation({ summary: 'Switch a routine on or off for families: { active: true }' })
+  setActive(@Req() req: Req, @Param('id') id: string, @Body() body: { active?: unknown }) {
+    return this.routines.setActive(req.user, id, body?.active);
+  }
+}
+
+/** One remark (R3): its author edits or deletes it (Admin may delete any); a caregiver marks it read. */
+@ApiTags('Daily Care')
+@ApiBearerAuth()
+@Roles(...ALL)
+@Controller({ path: 'care/remarks', version: '1' })
+export class CareRemarksController {
+  constructor(private readonly remarks: RemarksService) {}
+
+  @Patch(':id')
+  @ApiOperation({ summary: 'The author changes the text of their remark' })
+  @ApiBody({ schema: { type: 'object', example: { text: 'Give with warm water.' } } })
+  edit(@Req() req: Req, @Param('id') id: string, @Body() body: Record<string, unknown>) {
+    return this.remarks.edit(req.user, id, body);
+  }
+
+  @Delete(':id')
+  @ApiOperation({ summary: 'The author (or an Admin) deletes a remark' })
+  remove(@Req() req: Req, @Param('id') id: string) {
+    return this.remarks.remove(req.user, id);
+  }
+
+  @Post(':id/read')
+  @ApiOperation({ summary: 'Caregiver: mark a remark read (the family and the office see who read it)' })
+  read(@Req() req: Req, @Param('id') id: string) {
+    return this.remarks.markRead(req.user, id);
+  }
+}
+
 @ApiTags('Daily Care')
 @ApiBearerAuth()
 @Roles(UserRole.STAFF)

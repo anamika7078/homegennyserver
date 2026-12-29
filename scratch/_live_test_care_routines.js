@@ -13,13 +13,14 @@
  *   TEST_BASE=http://localhost:3101/api/v1 DATABASE_URL=... node scratch/_live_test_care_routines.js
  */
 const { Client } = require('pg');
+const { createHmac } = require('crypto');
 const bcrypt = require('bcryptjs');
 const { createCustomer } = require('./_fixtures');
 require('dotenv').config();
 
 const BASE = process.env.TEST_BASE || 'http://localhost:3001/api/v1';
 const RM_PHONE = '9800000002';
-const ADMIN_PHONE = process.env.ADMIN_PHONE || '9800000001';
+const ADMIN_PHONE = process.env.ADMIN_PHONE || '9800000003';
 const HQ = '00000000-0000-0000-0000-000000000001';
 const PW = 'hg';
 const ONLY = (process.env.ONLY || '').split(',').filter(Boolean);
@@ -67,6 +68,27 @@ async function login(phone, password = PW) {
   throw new Error(`login throttled for ${phone}`);
 }
 
+const BASE32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+function totpCode(secret) {
+  const str = String(secret).toUpperCase().replace(/=+$/, '').replace(/\s/g, '');
+  let bits = 0, value = 0; const out = [];
+  for (const ch of str) { const i = BASE32.indexOf(ch); if (i === -1) continue; value = (value << 5) | i; bits += 5; if (bits >= 8) { out.push((value >>> (bits - 8)) & 0xff); bits -= 8; } }
+  const buf = Buffer.alloc(8);
+  buf.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 1000 / 30)));
+  const d = createHmac('sha1', Buffer.from(out)).update(buf).digest();
+  const o = d[d.length - 1] & 0x0f;
+  return String((((d[o] & 0x7f) << 24) | ((d[o + 1] & 0xff) << 16) | ((d[o + 2] & 0xff) << 8) | (d[o + 3] & 0xff)) % 1000000).padStart(6, '0');
+}
+async function loginAdmin(db) {
+  if (logins && logins % 5 === 0) { console.log('  (waiting out the login rate limit…)'); await new Promise((r) => setTimeout(r, 61_000)); }
+  logins++;
+  const secret = ((await db.query(`SELECT metadata FROM users WHERE phone = $1`, [ADMIN_PHONE])).rows[0]?.metadata ?? {}).totp_secret;
+  const r = await req('POST', '/auth/login', { body: { phone: ADMIN_PHONE, password: process.env.ADMIN_PASSWORD || PW, ...(secret ? { totp: totpCode(secret) } : {}) } });
+  const t = r.body?.access_token ?? r.body?.accessToken;
+  if (!t) throw new Error(`admin login failed: ${r.status} ${msg(r)}`);
+  return t;
+}
+
 const ist = () => new Date(Date.now() + 330 * 60_000);
 const nowMin = () => ist().getUTCHours() * 60 + ist().getUTCMinutes();
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
@@ -81,6 +103,7 @@ async function main() {
     const hash = await bcrypt.hash(PW, 10);
     const tag = String(Date.now()).slice(-6);
     let n = 0;
+    let gT = null;
 
     async function staff(series, name) {
       n++;
@@ -292,7 +315,7 @@ async function main() {
       check('night SC gets the 21:00 and the 07:00 dose (07:00 is inside 20:00–08:00)', ['MEDICATION@07:00', 'MEDICATION@21:00'].every((t) => times(ds).includes(t)) && !times(ds).includes('ACTIVITY@10:00'), times(ds));
 
       // Home G: only a UC → medicines refused, as before.
-      const gT = await login(G.phone, G.password);
+      gT = await login(G.phone, G.password);
       const sG = await req('PUT', `/care/placements/${pG}/plan`, { token: gT, body: { medications: [{ name: 'X', dose: '1', times: ['09:00'] }] } });
       check('a home with only an Unskilled Caretaker: medicines still refused', sG.status === 400 && /Unskilled Caretaker/.test(msg(sG)), msg(sG));
 
@@ -324,6 +347,127 @@ async function main() {
       const { rows: mvEv } = await db.query(`SELECT count(*)::int n FROM care_task_events WHERE placement_id = $1 AND event = 'MOVED' AND payload->>'reason' = 'RELIEF_ON_DUTY'`, [pERel]);
       check('the move is in the audit trail', mvEv[0].n >= 2, mvEv);
     }
+
+    // ── R3: remarks ──────────────────────────────────────────────────────────
+    console.log('\nR3 — remarks on plan items');
+    const planNow = (await req('GET', `/care/placements/${pDay}/plan`, { token: aT })).body.plan;
+    const metId = planNow.medications[0].id;
+    const vBefore = planNow.version;
+    const r1 = await req('POST', `/care/placements/${pDay}/plan/items/MEDICATION/${metId}/remarks`, { token: aT, body: { text: 'Give with warm water, not cold.' } });
+    check('family adds a remark under Metformin', ok2xx(r1) && r1.body?.author_label === 'Family' && r1.body?.mine === true, msg(r1) || r1.body);
+    const r2 = await req('POST', `/care/placements/${pNight}/plan/items/medication/${metId}/remarks`, { token: rmT, body: { text: 'Doctor says: stop if stomach upset.' } });
+    check('RM adds one from the other placement (same home, same item)', ok2xx(r2) && /\(RM\)$/.test(r2.body?.author_label ?? ''), msg(r2) || r2.body);
+    const rs = await req('POST', `/care/placements/${pDay}/plan/items/MEDICATION/${metId}/remarks`, { token: dayT, body: { text: 'I can write?' } });
+    check('a caregiver cannot write remarks', rs.status === 403, rs.status);
+    check('empty remark refused', (await req('POST', `/care/placements/${pDay}/plan/items/MEDICATION/${metId}/remarks`, { token: aT, body: { text: '  ' } })).status === 400);
+    check('over 500 characters refused', (await req('POST', `/care/placements/${pDay}/plan/items/MEDICATION/${metId}/remarks`, { token: aT, body: { text: 'x'.repeat(501) } })).status === 400);
+    check('unknown item refused', (await req('POST', `/care/placements/${pDay}/plan/items/MEDICATION/00000000-0000-0000-0000-000000000000/remarks`, { token: aT, body: { text: 'x' } })).status === 404);
+    check('unknown item type refused', (await req('POST', `/care/placements/${pDay}/plan/items/MEAL/${metId}/remarks`, { token: aT, body: { text: 'x' } })).status === 400);
+    const pAfter = (await req('GET', `/care/placements/${pDay}/plan`, { token: aT })).body.plan;
+    check('a remark is not a plan change (same version)', pAfter.version === vBefore, { before: vBefore, after: pAfter.version });
+    check('both nurses told about both remarks', (await notesOf(dayNurse.userId, 'CARE_REMARK_ADDED')).length === 2 && (await notesOf(nightNurse.userId, 'CARE_REMARK_ADDED')).length === 2);
+    check('family told about the RM\'s remark only', (await notesOf(A.portalUserId, 'CARE_REMARK_ADDED')).length === 1);
+    const nPlan = (await req('GET', `/care/placements/${pNight}/plan`, { token: nightT })).body.plan;
+    const nRem = nPlan.medications[0].remarks ?? [];
+    check('night nurse sees both remarks under the medicine, newest first, both new', nRem.length === 2 && nRem[0].text.startsWith('Doctor says') && nRem.every((x) => x.is_new === true), nRem);
+    check('…and cannot see who read them (that is for the family)', nRem.every((x) => x.read_by === undefined));
+    const dTask = ((await day(dayT, pDay)).body?.tasks ?? []).find((t) => t.type === 'MEDICATION' && t.time === '09:00');
+    check('the remarks are on the day nurse\'s 09:00 task card', (dTask?.remarks ?? []).length === 2, dTask?.remarks);
+    const today1 = await req('GET', '/staff/care/today', { token: dayT });
+    check('Today counts unread remarks', today1.body?.placements?.find((x) => x.placement_id === pDay)?.unread_remarks === 2, today1.body?.placements?.map((x) => x.unread_remarks));
+    const rd = await req('POST', `/care/remarks/${r1.body?.id}/read`, { token: nightT });
+    check('night nurse marks the family\'s remark read', ok2xx(rd) && rd.body?.is_new === false, msg(rd) || rd.body);
+    const fam = (await req('GET', `/care/placements/${pDay}/remarks`, { token: aT })).body;
+    check('family sees who read it', fam?.items?.find((x) => x.id === r1.body?.id)?.read_by?.[0]?.staff_name === 'Neha Night Nurse', fam?.items);
+    check('…the day nurse still has it as new', (await req('GET', `/care/placements/${pDay}/remarks`, { token: dayT })).body?.unread === 2);
+    const ed = await req('PATCH', `/care/remarks/${r1.body?.id}`, { token: aT, body: { text: 'Give with warm water.' } });
+    check('family edits its own remark', ok2xx(ed) && ed.body?.text === 'Give with warm water.' && ed.body?.edited === true, msg(ed) || ed.body);
+    check('family cannot edit the RM\'s remark', (await req('PATCH', `/care/remarks/${r2.body?.id}`, { token: aT, body: { text: 'x' } })).status === 403);
+    check('RM cannot delete the family\'s remark', (await req('DELETE', `/care/remarks/${r1.body?.id}`, { token: rmT })).status === 403);
+    check('a caregiver cannot delete one', (await req('DELETE', `/care/remarks/${r1.body?.id}`, { token: dayT })).status === 403);
+    const otherFam = await req('GET', `/care/placements/${pDay}/remarks`, { token: await login(B.phone, B.password) });
+    check('another family cannot read them', otherFam.status === 404, otherFam.status);
+    // Remarks survive a plan edit.
+    const pe = await req('PUT', `/care/placements/${pDay}/plan`, { token: aT, body: { ...pAfter, medications: pAfter.medications.map((m) => ({ ...m, dose: '1000' })) } });
+    check('after a plan edit the remarks are still there', ok2xx(pe) && (pe.body?.plan?.medications?.[0]?.remarks ?? []).length === 2, msg(pe) || pe.body?.plan?.medications?.[0]?.remarks);
+
+    const adminT = await loginAdmin(db);
+    const del = await req('DELETE', `/care/remarks/${r1.body?.id}`, { token: adminT });
+    check('Admin deletes any remark', ok2xx(del) && del.body?.deleted === true, msg(del));
+    check('…and it is gone from the lists', (await req('GET', `/care/placements/${pDay}/remarks`, { token: aT })).body?.count === 1);
+
+    // ── R4: routines ─────────────────────────────────────────────────────────
+    console.log('\nR4 — routine library');
+    const al = await req('GET', '/admin/care-routines', { token: adminT });
+    const seeded = ['Elderly basic care', 'Bed-ridden patient', 'Diabetic elder', 'Post-surgery recovery', 'Dementia care', 'Stroke recovery'];
+    const seededRows = (al.body?.items ?? []).filter((r) => seeded.includes(r.name));
+    check('Admin sees the 6 starter routines', seededRows.length === 6, (al.body?.items ?? []).map((r) => r.name));
+    check('…all switched off (to be checked first)', seededRows.every((r) => r.active === false), seededRows.map((r) => `${r.name}:${r.active}`));
+    const famList = await req('GET', '/care/routines', { token: aT });
+    check('families do not see switched-off routines', ok2xx(famList) && !(famList.body?.items ?? []).some((r) => seeded.includes(r.name) && !r.active), famList.body?.items?.map((r) => r.name));
+    check('a caregiver cannot open the routine list', (await req('GET', '/care/routines', { token: dayT })).status === 403);
+    check('a family cannot open the admin library', (await req('GET', '/admin/care-routines', { token: aT })).status === 403);
+    // Each starter routine passes the plan's own rules.
+    let seedOk = 0;
+    for (const r of seededRows) {
+      const c = await req('POST', '/admin/care-routines', { token: adminT, body: { name: `${r.name} check ${tag}`, items: r.items } });
+      if (ok2xx(c)) { seedOk++; made.routines.push(c.body.id); } else console.log('    seed check failed:', r.name, msg(c));
+    }
+    check('every starter routine passes the care plan rules', seedOk === 6, seedOk);
+
+    const withMed = await req('POST', '/admin/care-routines', { token: adminT, body: { name: `Bad ${tag}`, items: { medications: [{ name: 'X', dose: '1', times: ['09:00'] }], activities: [{ type: 'WALK', times: ['10:00'] }] } } });
+    check('a routine with medicines is refused', withMed.status === 400 && /medicines/.test(msg(withMed)), msg(withMed));
+    const badType = await req('POST', '/admin/care-routines', { token: adminT, body: { name: `Bad2 ${tag}`, items: { activities: [{ type: 'DIAPER', times: ['10:00'] }] } } });
+    check('an activity type the app does not know is refused', badType.status === 400, msg(badType));
+    const emptyR = await req('POST', '/admin/care-routines', { token: adminT, body: { name: `Bad3 ${tag}`, items: { dos: 'x' } } });
+    check('a routine with no check or activity is refused', emptyR.status === 400, msg(emptyR));
+    const rtName = `Evening care ${tag}`;
+    const mk = await req('POST', '/admin/care-routines', { token: adminT, body: {
+      name: rtName, suits: 'Test', items: {
+        vitals: [{ type: 'PULSE', times: ['19:00'] }],
+        activities: [{ type: 'WALK', title: 'Evening walk', times: ['17:30', '18:30'] }, { type: 'OTHER', title: 'Warm milk', times: ['21:30'], sections: { '21:30': 'NIGHT' } }],
+        dos: 'Talk to him in the evening',
+      },
+    } });
+    check('Admin creates a routine (off by default, version 1)', ok2xx(mk) && mk.body?.active === false && mk.body?.version === 1, msg(mk) || mk.body);
+    made.routines.push(mk.body?.id);
+    const dupe = await req('POST', '/admin/care-routines', { token: adminT, body: { name: rtName.toUpperCase(), items: { activities: [{ type: 'WALK', times: ['10:00'] }] } } });
+    check('two routines cannot share a name', dupe.status === 400, msg(dupe));
+    const offDraft = await req('POST', `/care/placements/${pDay}/plan/routine-draft`, { token: aT, body: { routine_ids: [mk.body?.id] } });
+    check('a switched-off routine cannot be used', offDraft.status === 400, msg(offDraft));
+    const on = await req('POST', `/admin/care-routines/${mk.body?.id}/active`, { token: adminT, body: { active: true } });
+    check('Admin switches it on (a new version)', ok2xx(on) && on.body?.active === true && on.body?.version === 2, on.body);
+    check('families now see it', ((await req('GET', '/care/routines', { token: aT })).body?.items ?? []).some((r) => r.id === mk.body?.id));
+
+    const before = (await req('GET', `/care/placements/${pDay}/plan`, { token: aT })).body.plan;
+    const dr = await req('POST', `/care/placements/${pDay}/plan/routine-draft`, { token: aT, body: { routine_ids: [mk.body?.id] } });
+    const draft = dr.body?.draft;
+    check('family gets a draft (not saved)', ok2xx(dr) && dr.body?.saved === false && !!draft, msg(dr));
+    check('…the existing walk gains the 18:30 time, not a second walk', (draft?.activities ?? []).filter((a) => a.title === 'Evening walk').length === 1 && draft.activities.find((a) => a.title === 'Evening walk').times.join() === '17:30,18:30', draft?.activities);
+    check('…new items are added (Warm milk, PULSE check)', draft?.activities?.some((a) => a.title === 'Warm milk' && a.sections?.['21:30'] === 'NIGHT') && draft?.vitals?.some((v) => v.type === 'PULSE'), draft);
+    check('…the medicines stay as they were', (draft?.medications ?? []).length === before.medications.length && draft.medications[0].id === before.medications[0].id);
+    check('…dos gain the routine\'s line', /Talk to him in the evening/.test(draft?.dos ?? ''), draft?.dos);
+    check('…the plan is unchanged until saved', (await req('GET', `/care/placements/${pDay}/plan`, { token: aT })).body.plan.version === before.version);
+    check('a caregiver cannot ask for a draft', (await req('POST', `/care/placements/${pDay}/plan/routine-draft`, { token: dayT, body: { routine_ids: [mk.body?.id] } })).status === 403);
+    const saveDraft = await req('PUT', `/care/placements/${pDay}/plan`, { token: aT, body: draft });
+    check('family saves the draft', ok2xx(saveDraft) && saveDraft.body?.plan?.version === before.version + 1, msg(saveDraft));
+    check('…the plan remembers the routine', (saveDraft.body?.plan?.applied_routines ?? []).some((r) => r.name === rtName && r.version === 2), saveDraft.body?.plan?.applied_routines);
+    const nightAfter = (await req('GET', `/care/placements/${pNight}/plan`, { token: aT })).body.plan;
+    check('…and the night placement has it too', nightAfter.activities.some((a) => a.title === 'Warm milk'), nightAfter.activities.map((a) => a.title));
+    const again = await req('POST', `/care/placements/${pDay}/plan/routine-draft`, { token: aT, body: { routine_ids: [mk.body?.id] } });
+    check('applying it again adds nothing twice', ok2xx(again) && (again.body?.added ?? []).length === 0 && again.body.draft.activities.filter((a) => a.title === 'Warm milk').length === 1, again.body?.added);
+
+    const upd = await req('PUT', `/admin/care-routines/${mk.body?.id}`, { token: adminT, body: { items: { activities: [{ type: 'WALK', title: 'Evening walk', times: ['17:30'] }, { type: 'OTHER', title: 'Foot massage', times: ['20:30'] }] } } });
+    check('Admin changes the routine (version 3)', ok2xx(upd) && upd.body?.version === 3, msg(upd) || upd.body);
+    const famPlan = (await req('GET', `/care/placements/${pDay}/plan`, { token: aT })).body.plan;
+    check('…the home\'s plan is NOT changed by it', !famPlan.activities.some((a) => a.title === 'Foot massage') && famPlan.version === saveDraft.body.plan.version, famPlan.activities.map((a) => a.title));
+    const one = await req('GET', `/admin/care-routines/${mk.body?.id}`, { token: adminT });
+    check('Admin sees 3 versions and 1 home using it', one.body?.versions?.length === 3 && one.body?.used_by_homes === 1, { v: one.body?.versions?.length, used: one.body?.used_by_homes });
+    if (!gT) gT = await login(G.phone, G.password);
+    const withVital = await req('POST', '/admin/care-routines', { token: adminT, body: { name: `Pulse only ${tag}`, active: true, items: { vitals: [{ type: 'PULSE', times: ['09:00'] }], activities: [{ type: 'WALK', times: ['10:00'] }] } } });
+    made.routines.push(withVital.body?.id);
+    const gDraft2 = await req('POST', `/care/placements/${pG}/plan/routine-draft`, { token: gT, body: { routine_ids: [withVital.body?.id] } });
+    check('UC-only home: the routine\'s checks are left out, with a warning', ok2xx(gDraft2) && !(gDraft2.body?.draft?.vitals ?? []).length && /Skilled Caretaker/.test((gDraft2.body?.warnings ?? [])[0] ?? '') && gDraft2.body.draft.activities.length === 1, gDraft2.body);
   } finally {
     // Settings back as they were.
     for (const s of settingsBefore) await db.query(`UPDATE system_settings SET value = $2::jsonb WHERE key = $1`, [s.key, JSON.stringify(s.value)]).catch(() => {});

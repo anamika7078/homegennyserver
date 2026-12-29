@@ -3167,6 +3167,8 @@ model CareItemRemark {
   /// CLIENT | RM | BM | ADMIN
   authorRole String    @map("author_role") @db.VarChar(20)
   authorName String?   @map("author_name") @db.VarChar(120)
+  /// Caregivers who marked it read: [{ staff_id, at }]
+  readBy     Json      @default("[]") @map("read_by")
   createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt  DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
   deletedAt  DateTime? @map("deleted_at") @db.Timestamptz(6)
