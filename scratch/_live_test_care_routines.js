@@ -508,7 +508,10 @@ async function main() {
     const sr2 = await req('GET', '/rm/care/site-readiness', { token: rmT });
     check('check-ins far from the pin show FAR', farShift.rowCount === 1 && (sr2.body?.items ?? []).find((i) => i.placement_id === pERel)?.status === 'FAR', (sr2.body?.items ?? []).find((i) => i.placement_id === pERel));
     check('families cannot open it', (await req('GET', '/rm/care/site-readiness', { token: aT })).status === 403);
+    if (process.env.KEEP) console.log(`\nKEEP ${JSON.stringify({ pDay, pNight, pB, pDUc, pEReg, A: A.phone, dayNurse: dayNurse.phone })}`);
   } finally {
+    // KEEP=1 leaves the households in place (for clicking through the website); the next run without it does not clean them.
+    if (process.env.KEEP) { await db.end(); console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail ? 1 : 0); }
     // Settings back as they were.
     for (const s of settingsBefore) await db.query(`UPDATE system_settings SET value = $2::jsonb WHERE key = $1`, [s.key, JSON.stringify(s.value)]).catch(() => {});
     const users = [...made.users];

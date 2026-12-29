@@ -857,6 +857,9 @@ async function main() {
       await req('PUT', `/care/placements/${pDay}/plan`, { token: rclientT, body: planBody });
       const dayTasks = (await req('GET', `/care/placements/${pDay}/day`, { token: rmT })).body?.tasks ?? [];
       check('a 09:00 8-hour shift gets none', !dayTasks.some((t) => t.type === 'NIGHT_CHECK'), dayTasks.map((t) => t.type));
+      // The day nurse leaves again: with her in the home, day tasks are hers (one plan per
+      // home, routed by duty hours — CARE_ROUTINES_PLAN D2); the rest of C4 is about one 24-hour nurse.
+      await db.query(`UPDATE placements SET status = 'EXITED', exit_date = CURRENT_DATE WHERE id = $1`, [pDay]);
       const live4 = (await req('GET', `/care/placements/${p4}/plan`, { token: rmT })).body?.plan;
       const off = await req('PUT', `/care/placements/${p4}/plan`, { token: rmT, body: { medications: live4.medications, activities: live4.activities, night_checks: false } });
       check('the RM switches night checks off', off.status === 200 && off.body?.plan?.night_checks === false && (off.body?.plan?.changes ?? []).some((c) => /Night checks: automatic → off/.test(c.text)), off.body?.plan?.changes);
