@@ -533,10 +533,10 @@ async function main() {
       await db.query(`DELETE FROM placements WHERE id = ANY($1::uuid[])`, [made.placements]).catch((e) => console.log('  cleanup placements:', e.message));
     }
     await db.query(`DELETE FROM notifications WHERE user_id = ANY($1::uuid[])`, [users]).catch(() => {});
+    await db.query(`DELETE FROM staff_location_pings WHERE staff_id = ANY($1::uuid[])`, [made.staff]).catch(() => {});
     await db.query(`UPDATE staff_applicants SET user_id = NULL, deleted_at = NOW() WHERE id = ANY($1::uuid[])`, [made.staff]).catch(() => {});
     for (const u of made.users) {
       await db.query(`DELETE FROM user_sessions WHERE user_id = $1`, [u]).catch(() => {});
-      await db.query(`DELETE FROM staff_location_pings WHERE user_id = $1`, [u]).catch(() => {});
       await db.query(`DELETE FROM users WHERE id = $1`, [u]).catch(() => {});
     }
     for (const c of made.customers) await c.teardown().catch((e) => console.log('  cleanup customer:', e.message));
