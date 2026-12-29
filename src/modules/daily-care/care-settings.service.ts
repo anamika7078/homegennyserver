@@ -28,6 +28,12 @@ export interface CareSettings {
   score_escalate_days: number;
   client_summary_time: string;
   client_gallery_days: number;
+  /** Day section starts (IST), CARE_ROUTINES_PLAN.md D1. */
+  day_starts: string;
+  /** Night section starts (IST). */
+  night_starts: string;
+  /** Give each task to the caregiver on duty at its time (R2). Off = every caregiver gets every task, as before. */
+  route_by_duty: boolean;
 }
 
 export const PROOF_TAGS = ['MEDICINE', 'PATIENT', 'MEAL_BEFORE', 'MEAL_AFTER', 'READING', 'SETUP', 'MOBILITY', 'NIGHT', 'CHECKIN'];
@@ -64,6 +70,9 @@ export const CARE_DEFAULTS: CareSettings = {
   score_escalate_days: 3,
   client_summary_time: '21:00',
   client_gallery_days: 90,
+  day_starts: '08:00',
+  night_starts: '20:00',
+  route_by_duty: true,
 };
 
 type Field = keyof CareSettings;
@@ -125,6 +134,9 @@ const PARSERS: Record<Field, (f: string, v: unknown) => unknown> = {
   score_escalate_days: intIn(1, 30),
   client_summary_time: hhmm,
   client_gallery_days: intIn(7, 365),
+  day_starts: hhmm,
+  night_starts: hhmm,
+  route_by_duty: bool,
 };
 
 const LABELS: Record<Field, string> = {
@@ -140,6 +152,9 @@ const LABELS: Record<Field, string> = {
   score_escalate_days: 'Escalate after this many low days in a row',
   client_summary_time: 'Client daily summary time (IST)',
   client_gallery_days: 'Days of photos the client can browse',
+  day_starts: 'Day section of the task list starts at (IST)',
+  night_starts: 'Night section of the task list starts at (IST)',
+  route_by_duty: 'Give each task to the caregiver on duty at its time',
 };
 
 const CACHE_MS = 30_000;
@@ -210,6 +225,8 @@ export class CareSettingsService {
     const parsed = sent.map((k) => [k as Field, PARSERS[k as Field](k, body[k])] as const);
 
     const cur = await this.all();
+    const next = { ...cur, ...Object.fromEntries(parsed) } as CareSettings;
+    if (next.day_starts === next.night_starts) throw new BadRequestException('Day and night cannot start at the same time.');
     await this.prisma.$transaction(async (tx) => {
       for (const [f, v] of parsed) {
         if (JSON.stringify(cur[f]) === JSON.stringify(v)) continue;

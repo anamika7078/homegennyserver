@@ -47,7 +47,9 @@
     "migrate:f1": "npm run migrate:finance",
     "test:qafix": "node scratch/_live_test_qafix_report.js && node -e \"console.log('cooling down for the auth rate limit (5 logins/60s)...');setTimeout(()=>{},65000)\" && node scratch/_live_test_qafix_api.js",
     "migrate:approval-terms": "node scratch/_approval_terms_migration.js",
-    "test:approval-terms": "node scratch/_live_test_approval_terms.js"
+    "test:approval-terms": "node scratch/_live_test_approval_terms.js",
+    "migrate:care-routines": "node scratch/_care_routines_migration.js",
+    "test:care-routines": "node scratch/_live_test_care_routines.js"
   },
   "dependencies": {
     "@google-cloud/logging": "^11.0.0",

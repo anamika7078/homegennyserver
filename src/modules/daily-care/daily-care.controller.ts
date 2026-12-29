@@ -123,6 +123,13 @@ export class PlacementCareController {
     return this.care.getDay(req.user, pid, date);
   }
 
+  @Get('home-day')
+  @ApiOperation({ summary: "The whole home's day (CARE_ROUTINES_PLAN R2): every caregiver's tasks with staff_name, Day/Night counts, who is on duty, and what no caregiver covers today. Family and office only." })
+  @ApiQuery({ name: 'date', required: false, example: '2026-12-29' })
+  homeDay(@Req() req: Req, @Param('pid') pid: string, @Query('date') date?: string) {
+    return this.care.homeDay(req.user, pid, date);
+  }
+
   @Get('history')
   @ApiOperation({ summary: 'Per-day adherence and every vital reading (default last 7 days, max 92)' })
   history(@Req() req: Req, @Param('pid') pid: string, @Query('from') from?: string, @Query('to') to?: string) {

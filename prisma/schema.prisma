@@ -2717,6 +2717,8 @@ model CareTask {
   title         String    @db.VarChar(255)
   /// HH:MM, IST
   scheduledTime String    @map("scheduled_time") @db.VarChar(5)
+  /// DAY | NIGHT (CARE_ROUTINES_PLAN.md R2). Null only on rows made before it.
+  section       String?   @db.VarChar(5)
   /// PENDING | DONE | SKIPPED | MISSED
   status        String    @default("PENDING") @db.VarChar(20)
   doneAt        DateTime? @map("done_at") @db.Timestamptz(6)
@@ -3110,6 +3112,85 @@ model MenuTemplate {
   updatedAt DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
 
   @@map("menu_templates")
+}
+
+/// A ready-made task list the family can start a care plan from (CARE_ROUTINES_PLAN.md R4).
+/// Checks, activities, dos/don'ts and the night-check setting; never medicines (D5).
+/// What goes into a plan is a copy: editing a routine never changes a plan (D7).
+/// Raw-SQL table: scratch/_care_routines_migration.js.
+model CareRoutine {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name        String   @db.VarChar(120)
+  description String?
+  /// Who it is for, in words, e.g. "Bed-ridden or mostly in bed"
+  suits       String?  @db.VarChar(255)
+  /// { vitals: [...], activities: [...], dos, donts, night_checks } — the care plan's own shapes
+  items       Json     @default("{}")
+  /// Families see only active routines. Seeded ones start inactive until checked (D8).
+  active      Boolean  @default(false)
+  version     Int      @default(1)
+  createdBy   String?  @map("created_by") @db.Uuid
+  updatedBy   String?  @map("updated_by") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt   DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  @@map("care_routines")
+}
+
+/// Every saved version of a routine, never updated.
+model CareRoutineVersion {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  routineId   String   @map("routine_id") @db.Uuid
+  version     Int
+  name        String   @db.VarChar(120)
+  description String?
+  suits       String?  @db.VarChar(255)
+  items       Json     @default("{}")
+  active      Boolean
+  changedBy   String?  @map("changed_by") @db.Uuid
+  changedAt   DateTime @default(now()) @map("changed_at") @db.Timestamptz(6)
+
+  @@unique([routineId, version], map: "care_routine_versions_routine_version_key")
+  @@map("care_routine_versions")
+}
+
+/// A remark on one care plan item, by the family or the office; the caregiver reads it (R3).
+/// Per home (client) and item id: item ids stay the same across plan versions.
+model CareItemRemark {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  clientId   String    @map("client_id") @db.Uuid
+  /// MEDICATION | VITAL | ACTIVITY
+  itemType   String    @map("item_type") @db.VarChar(20)
+  itemId     String    @map("item_id") @db.VarChar(64)
+  text       String    @db.VarChar(500)
+  authorId   String?   @map("author_id") @db.Uuid
+  /// CLIENT | RM | BM | ADMIN
+  authorRole String    @map("author_role") @db.VarChar(20)
+  authorName String?   @map("author_name") @db.VarChar(120)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt  DateTime  @default(now()) @map("updated_at") @db.Timestamptz(6)
+  deletedAt  DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  @@index([clientId, itemType, itemId], map: "idx_care_item_remarks_item")
+  @@map("care_item_remarks")
+}
+
+/// A note one caregiver leaves for the next one on duty (R6).
+model CareHandover {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  clientId    String   @map("client_id") @db.Uuid
+  placementId String   @map("placement_id") @db.Uuid
+  staffId     String   @map("staff_id") @db.Uuid
+  shiftDate   DateTime @map("shift_date") @db.Date
+  /// DAY | NIGHT — the section the writer was on
+  section     String   @db.VarChar(5)
+  text        String   @db.VarChar(1000)
+  /// [{ staff_id, at }]
+  readBy      Json     @default("[]") @map("read_by")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@index([clientId, createdAt(sort: Desc)], map: "idx_care_handovers_client")
+  @@map("care_handovers")
 }
 
 /// Terms & Conditions / Privacy Policy, versioned. The current one is the

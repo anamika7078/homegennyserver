@@ -26,6 +26,20 @@ import { CareSettingsService, Window } from './care-settings.service';
 import { NIGHT_SLOTS, Rule, computeWindow, coversNight, istInstant, mergeFlags, missingProof, proofTypeOf, tagWords, windowOf, withOverrides } from './proof-rules';
 import { MEALS, foodChart } from './cook.service';
 import { PushService } from '../push/push.service';
+import {
+  DEFAULT_BOUNDS,
+  HomeCaregiver,
+  Section,
+  SectionBounds,
+  dutyLabel,
+  dutyOf,
+  homeWarnings,
+  onDutyToday,
+  routeTask,
+  sectionByClock,
+  sectionOf,
+  sectionOfTask,
+} from './home-routing';
 
 /**
  * Phase C — the client's care plan for a caretaker, and the caretaker's day.
@@ -122,9 +136,38 @@ function assertPossibleBp(sys: number, dia: number) {
   if (dia >= sys) throw new BadRequestException('The lower blood pressure number must be smaller than the upper one.');
 }
 
-type Med = { id: string; name: string; dose: string; unit?: string; route: string; times: string[]; food_relation: string; frequency?: 'ALTERNATE' | 'WEEKLY'; days_of_week?: number[]; start_date?: string; end_date?: string; instructions?: string; prescription_file_id?: string };
-type Vital = { id: string; type: string; times: string[]; min?: number; max?: number; systolic_min?: number; systolic_max?: number; diastolic_min?: number; diastolic_max?: number };
-type Activity = { id: string; type: string; title: string; times: string[]; duration_min?: number; notes?: string };
+/** `sections`: a time moved by hand to the other section, e.g. { "19:30": "NIGHT" } (R2). Unset = by the clock. */
+type Sections = Record<string, Section>;
+type Med = { id: string; name: string; dose: string; unit?: string; route: string; times: string[]; food_relation: string; frequency?: 'ALTERNATE' | 'WEEKLY'; days_of_week?: number[]; start_date?: string; end_date?: string; instructions?: string; prescription_file_id?: string; sections?: Sections };
+type Vital = { id: string; type: string; times: string[]; min?: number; max?: number; systolic_min?: number; systolic_max?: number; diastolic_min?: number; diastolic_max?: number; sections?: Sections };
+type Activity = { id: string; type: string; title: string; times: string[]; duration_min?: number; notes?: string; sections?: Sections };
+type PlanItem = Med | Vital | Activity;
+/** A routine the plan was started from (R4): kept in the plan's metadata for the history. */
+export type AppliedRoutine = { id: string; version: number; name: string; applied_at: string };
+
+/**
+ * An item's hand-set sections. Not sent (the old app) → the previous version's,
+ * for the times it still has; sent → checked: each key one of its times, DAY or NIGHT.
+ */
+function parseSections(raw: unknown, sent: boolean, times: string[], prev: PlanItem | undefined, f: string): Sections | undefined {
+  let src: Record<string, unknown>;
+  if (!sent) src = (prev?.sections ?? {}) as Record<string, unknown>;
+  else if (raw === null || raw === undefined || raw === '') src = {};
+  else if (typeof raw !== 'object' || Array.isArray(raw)) throw new BadRequestException(`${f}.sections must be an object like { "21:00": "NIGHT" }.`);
+  else src = raw as Record<string, unknown>;
+  const out: Sections = {};
+  for (const [t, v] of Object.entries(src)) {
+    if (!times.includes(t)) {
+      if (sent) throw new BadRequestException(`${f}.sections: ${t} is not one of its times (${times.join(', ')}).`);
+      continue;
+    }
+    const sec = String(v ?? '').toUpperCase();
+    if (sec !== 'DAY' && sec !== 'NIGHT') throw new BadRequestException(`${f}.sections.${t} must be DAY or NIGHT.`);
+    out[t] = sec as Section;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+const has = (o: Record<string, unknown>, k: string) => Object.prototype.hasOwnProperty.call(o, k);
 
 const s = (v: unknown) => (v === undefined || v === null ? '' : String(v).trim());
 const optNum = (v: unknown, f: string) => {
@@ -151,7 +194,7 @@ export class CarePlanService {
   // ── Plan ──────────────────────────────────────────────────────────────────
 
   private async parsePlan(
-    target: { series: StaffSeries; placementId: string | null },
+    target: { series: StaffSeries; placementId: string | null; homeHasSc?: boolean },
     body: Record<string, unknown>,
     previous: CarePlan | null,
     opts: { allowEmpty?: boolean } = {},
@@ -168,7 +211,15 @@ export class CarePlanService {
       return id && prevIds.has(id) ? id : randomUUID();
     };
 
-    const isUc = target.series === StaffSeries.UNSKILLED_CARE;
+    // An Unskilled Caretaker's placement may carry medicines when a Skilled Caretaker
+    // works in the same home (R1): the plan is the home's, and routing gives them to the SC.
+    const isUc = target.series === StaffSeries.UNSKILLED_CARE && !target.homeHasSc;
+    const prevById = new Map<string, PlanItem>([
+      ...((previous?.medications as Med[]) ?? []).map((m) => [m.id, m] as const),
+      ...((previous?.vitals as Vital[]) ?? []).map((v) => [v.id, v] as const),
+      ...((previous?.activities as Activity[]) ?? []).map((a) => [a.id, a] as const),
+    ]);
+    const prevOf = (raw: unknown) => prevById.get(s(raw));
     const medsIn = Array.isArray(body.medications) ? (body.medications as Record<string, unknown>[]) : [];
     const vitalsIn = Array.isArray(body.vitals) ? (body.vitals as Record<string, unknown>[]) : [];
     // Same scope rule as the staff request: a UC may not give medicines or take vitals.
@@ -209,15 +260,17 @@ export class CarePlanService {
         throw new BadRequestException(`${f}: attach the prescription after the booking is confirmed.`);
       }
       const [rx] = m.prescription_file_id && target.placementId
-        ? await this.files.assertOwned(target.placementId, m.prescription_file_id, 'PRESCRIPTION')
+        ? await this.files.assertOwnedInHome(target.placementId, m.prescription_file_id, 'PRESCRIPTION')
         : [undefined];
+      const medTimes = parseTimes(m.times, `${f}.times`);
+      const medSections = parseSections(m.sections, has(m, 'sections'), medTimes, prevOf(m.id), f);
       medications.push({
         id: idFor(m.id),
         name,
         dose,
         ...(s(m.unit) ? { unit: s(m.unit) } : {}),
         route,
-        times: parseTimes(m.times, `${f}.times`),
+        times: medTimes,
         food_relation: food,
         // Daily is left unstored, so plans written before frequency existed do not read as changed.
         ...(frequency !== 'DAILY' ? { frequency: frequency as 'ALTERNATE' | 'WEEKLY' } : {}),
@@ -226,6 +279,7 @@ export class CarePlanService {
         ...(end ? { end_date: end } : {}),
         ...(s(m.instructions) ? { instructions: s(m.instructions) } : {}),
         ...(rx ? { prescription_file_id: rx } : {}),
+        ...(medSections ? { sections: medSections } : {}),
       });
     }
 
@@ -236,6 +290,8 @@ export class CarePlanService {
       const def = VITAL_DEFS[type];
       if (!def) throw new BadRequestException(`${f}.type must be one of ${Object.keys(VITAL_DEFS).join(', ')}.`);
       const times = parseTimes(v.times, `${f}.times`);
+      const vSections = parseSections(v.sections, has(v, 'sections'), times, prevOf(v.id), f);
+      const vSec = vSections ? { sections: vSections } : {};
       if (def.bp) {
         const r = {
           systolic_min: optNum(v.systolic_min, `${f}.systolic_min`) ?? BP_DEFAULT.systolic_min,
@@ -248,7 +304,7 @@ export class CarePlanService {
         if (r.systolic_min < S.min || r.systolic_max > S.max || r.diastolic_min < D.min || r.diastolic_max > D.max) {
           throw new BadRequestException(`Blood pressure safe range must stay within ${S.min}–${S.max} over ${D.min}–${D.max} mmHg.`);
         }
-        vitals.push({ id: idFor(v.id), type, times, ...r });
+        vitals.push({ id: idFor(v.id), type, times, ...r, ...vSec });
       } else {
         const min = optNum(v.min, `${f}.min`) ?? def.min;
         const max = optNum(v.max, `${f}.max`) ?? def.max;
@@ -258,7 +314,7 @@ export class CarePlanService {
         if (lim && ((min !== undefined && (min < lim.min || min > lim.max)) || (max !== undefined && (max < lim.min || max > lim.max)))) {
           throw new BadRequestException(`${def.label} safe range must stay within ${lim.min}–${lim.max} ${lim.unit}.`);
         }
-        vitals.push({ id: idFor(v.id), type, times, ...(min !== undefined ? { min } : {}), ...(max !== undefined ? { max } : {}) });
+        vitals.push({ id: idFor(v.id), type, times, ...(min !== undefined ? { min } : {}), ...(max !== undefined ? { max } : {}), ...vSec });
       }
     }
 
@@ -269,13 +325,16 @@ export class CarePlanService {
       if (!ACTIVITY_TYPES.includes(type)) throw new BadRequestException(`${f}.type must be one of ${ACTIVITY_TYPES.join(', ')}.`);
       const title = s(a.title) || type.replace(/_/g, ' ').toLowerCase().replace(/^\w/, (c) => c.toUpperCase());
       const dur = optNum(a.duration_min, `${f}.duration_min`);
+      const aTimes = parseTimes(a.times, `${f}.times`);
+      const aSections = parseSections(a.sections, has(a, 'sections'), aTimes, prevOf(a.id), f);
       activities.push({
         id: idFor(a.id),
         type,
         title,
-        times: parseTimes(a.times, `${f}.times`),
+        times: aTimes,
         ...(dur ? { duration_min: dur } : {}),
         ...(s(a.notes) ? { notes: s(a.notes) } : {}),
+        ...(aSections ? { sections: aSections } : {}),
       });
     }
 
@@ -303,6 +362,22 @@ export class CarePlanService {
       })();
     }
 
+    // Routines the plan was built from (R4): not sent → as before; sent → added to the list.
+    const prevRoutines = (((previous?.metadata ?? {}) as Record<string, unknown>).applied_routines ?? []) as AppliedRoutine[];
+    const appliedRoutines = [...prevRoutines];
+    if (has(body, 'applied_routines')) {
+      if (!Array.isArray(body.applied_routines)) throw new BadRequestException('applied_routines must be a list of routine ids.');
+      for (const raw of body.applied_routines as unknown[]) {
+        const id = s(typeof raw === 'object' && raw ? (raw as Record<string, unknown>).id : raw);
+        if (!id) continue;
+        const r = await this.prisma.careRoutine.findUnique({ where: { id }, select: { id: true, version: true, name: true } }).catch(() => null);
+        if (!r) throw new BadRequestException(`applied_routines: routine ${id} does not exist.`);
+        if (!appliedRoutines.some((x) => x.id === r.id && x.version === r.version)) {
+          appliedRoutines.push({ id: r.id, version: r.version, name: r.name, applied_at: new Date().toISOString() });
+        }
+      }
+    }
+
     const empty = !medications.length && !vitals.length && !activities.length && !s(body.diet_notes) && !s(body.dos) && !s(body.donts);
     // A booking may carry patient details only (QA D15: care needs are optional);
     // the family fills the plan in later. A care plan saved on its own still needs content.
@@ -319,6 +394,7 @@ export class CarePlanService {
       dos: s(body.dos) || null,
       donts: s(body.donts) || null,
       nightChecks,
+      appliedRoutines,
     };
   }
 
@@ -327,13 +403,22 @@ export class CarePlanService {
     if (!prev) return [{ type: 'CREATED', text: 'New care plan' }];
     const out: { type: string; text: string; medical?: boolean }[] = [];
     const medText = (m: Med) => `${m.name} ${m.dose}${m.unit ? ` ${m.unit}` : ''} at ${m.times.join(', ')}${freqText(m)}`;
-    const cmp = <T extends { id: string }>(a: T[], b: T[], kind: string, label: (x: T) => string, medical: boolean) => {
+    const noSec = (x: object) => ({ ...x, sections: undefined });
+    const cmp = <T extends { id: string; sections?: Sections; times: string[] }>(a: T[], b: T[], kind: string, label: (x: T) => string, medical: boolean) => {
       const before = new Map(a.map((x) => [x.id, x]));
       const after = new Map(b.map((x) => [x.id, x]));
       for (const [id, x] of after) {
         const old = before.get(id);
         if (!old) out.push({ type: `${kind}_ADDED`, text: `${titleKind(kind)} added: ${label(x)}`, medical });
-        else if (stableJson(old) !== stableJson(x)) out.push({ type: `${kind}_CHANGED`, text: `${titleKind(kind)} changed: ${label(old)} → ${label(x)}`, medical });
+        else if (stableJson(noSec(old)) !== stableJson(noSec(x))) out.push({ type: `${kind}_CHANGED`, text: `${titleKind(kind)} changed: ${label(old)} → ${label(x)}`, medical });
+        else if (stableJson(old.sections ?? {}) !== stableJson(x.sections ?? {})) {
+          // Moved between Day and Night by hand: say where each time now is.
+          const moved = x.times.filter((t) => (old.sections?.[t] ?? null) !== (x.sections?.[t] ?? null));
+          out.push({
+            type: 'SECTION_CHANGED',
+            text: `${titleKind(kind)} ${label(x)}: ${moved.map((t) => `${t} → ${x.sections?.[t] ? (x.sections[t] === 'NIGHT' ? 'Night' : 'Day') : 'by the clock'}`).join(', ')}`,
+          });
+        }
       }
       for (const [id, x] of before) if (!after.has(id)) out.push({ type: `${kind}_REMOVED`, text: `${titleKind(kind)} stopped: ${label(x)}`, medical });
     };
@@ -353,9 +438,123 @@ export class CarePlanService {
     return out;
   }
 
+  // ── One home, one plan (R1) ───────────────────────────────────────────────
+
+  async bounds(): Promise<SectionBounds> {
+    const c = await this.settings.all();
+    return { day_starts: c.day_starts ?? DEFAULT_BOUNDS.day_starts, night_starts: c.night_starts ?? DEFAULT_BOUNDS.night_starts };
+  }
+
+  /** The home's caretaker placements that are active now, with whether a relief checked in on `date`. */
+  async homeCaregivers(clientId: string, date = istNow().date): Promise<HomeCaregiver[]> {
+    const ps = await this.prisma.placement.findMany({
+      where: { clientId, status: { in: ACTIVE_PLACEMENT as never } },
+      select: { id: true, staffId: true, shiftStart: true, shiftHours: true, rateBasis: true, coversPlacementId: true, createdAt: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (!ps.length) return [];
+    const staff = await this.prisma.staffApplicant.findMany({
+      where: { id: { in: ps.map((p) => p.staffId) }, series: { in: CARE_SERIES } },
+      select: { id: true, fullName: true, series: true },
+    });
+    const byId = new Map(staff.map((x) => [x.id, x]));
+    const care = ps.filter((p) => byId.has(p.staffId));
+    const reliefIds = care.filter((p) => p.coversPlacementId).map((p) => p.id);
+    const reliefIn = new Set(
+      reliefIds.length
+        ? (await this.prisma.shiftLog.findMany({
+            where: { placementId: { in: reliefIds }, shiftDate: dbDate(date), checkInAt: { not: null } },
+            select: { placementId: true },
+          })).map((x) => x.placementId!)
+        : [],
+    );
+    return care.map((p) => ({
+      placementId: p.id,
+      staffId: p.staffId,
+      staffName: byId.get(p.staffId)!.fullName ?? '',
+      series: byId.get(p.staffId)!.series!,
+      shiftStart: p.shiftStart,
+      shiftHours: Number(p.shiftHours ?? 0),
+      rateBasis: p.rateBasis,
+      coversPlacementId: p.coversPlacementId,
+      createdAt: p.createdAt,
+      onDutyToday: reliefIn.has(p.id),
+    }));
+  }
+
+  /** The plan as parsePlan returns it, from a stored row — to copy it to another caregiver of the home. */
+  private parsedFromRow(p: CarePlan): Awaited<ReturnType<CarePlanService['parsePlan']>> {
+    const meta = (p.metadata ?? {}) as Record<string, unknown>;
+    return {
+      empty: false,
+      patient: p.patient as never,
+      medications: p.medications as Med[],
+      vitals: p.vitals as Vital[],
+      activities: p.activities as Activity[],
+      dietNotes: p.dietNotes,
+      dos: p.dos,
+      donts: p.donts,
+      nightChecks: typeof meta.night_checks === 'boolean' ? meta.night_checks : null,
+      appliedRoutines: (meta.applied_routines ?? []) as AppliedRoutine[],
+    };
+  }
+
+  /**
+   * A caregiver who joins a home that already has a care plan gets that plan
+   * (R1): copied as this placement's version, so the family never writes it twice.
+   * Returns the placement's active plan, or null when the home has none.
+   */
+  async adoptHomePlan(placementId: string): Promise<CarePlan | null> {
+    const own = await this.prisma.carePlan.findFirst({ where: { placementId, status: 'ACTIVE' } });
+    if (own) return own;
+    const pl = await this.prisma.placement.findUnique({ where: { id: placementId }, select: { clientId: true, status: true } });
+    if (!pl || !ACTIVE_PLACEMENT.includes(pl.status)) return null;
+    const src = await this.prisma.carePlan.findFirst({
+      where: { clientId: pl.clientId, status: 'ACTIVE', placementId: { not: placementId }, placement: { status: { in: ACTIVE_PLACEMENT as never } } },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!src) return null;
+    const ctx = await this.access.resolve({ id: '', role: 'ADMIN' }, placementId);
+    if (!CARE_SERIES.includes(ctx.staff.series)) return null;
+    return this.writeVersion(ctx, this.parsedFromRow(src), [{ type: 'CREATED', text: 'Care plan of this home' }], src.createdBy, src.createdByRole ?? 'CLIENT', {
+      notifyClient: false,
+      onlyIfNone: true,
+      copiedFrom: src.id,
+    });
+  }
+
+  /**
+   * Homes whose caregivers hold different plans (written before R1): the newest
+   * becomes everyone's (D11). Run by the hourly sweep; a no-op once in step.
+   */
+  async syncHomePlans() {
+    const plans = await this.prisma.carePlan.findMany({
+      where: { status: 'ACTIVE', placement: { status: { in: ACTIVE_PLACEMENT as never } } },
+      orderBy: { createdAt: 'desc' },
+    });
+    const byHome = new Map<string, CarePlan[]>();
+    for (const p of plans) byHome.set(p.clientId, [...(byHome.get(p.clientId) ?? []), p]);
+    let synced = 0;
+    for (const [, list] of byHome) {
+      if (list.length < 2) continue;
+      const [newest, ...rest] = list;
+      const want = this.parsedFromRow(newest);
+      for (const p of rest) {
+        const changes = this.diff(p, want);
+        if (!changes.length) continue;
+        const ctx = await this.access.resolve({ id: '', role: 'ADMIN' }, p.placementId).catch(() => null);
+        if (!ctx) continue;
+        await this.writeVersion(ctx, want, changes, newest.createdBy, newest.createdByRole ?? 'CLIENT', { notifyClient: false, copiedFrom: newest.id });
+        synced++;
+      }
+    }
+    return synced;
+  }
+
   async getPlan(user: AuthUser, placementId: string) {
     const ctx = await this.access.resolve(user, placementId);
     this.access.assertCare(ctx);
+    if (ctx.active) await this.adoptHomePlan(placementId);
     const [active, versions] = await Promise.all([
       this.prisma.carePlan.findFirst({ where: { placementId, status: 'ACTIVE' } }),
       this.prisma.carePlan.findMany({
@@ -379,8 +578,10 @@ export class CarePlanService {
       placement_id: placementId,
       staff: { id: ctx.staff.id, name: ctx.staff.fullName, series: ctx.staff.series },
       client: { id: ctx.client.id, name: ctx.client.customerName },
-      plan: active ? { ...this.planDto(active), created_by_name: active.createdBy ? editors.get(active.createdBy) ?? null : null } : null,
+      plan: active ? { ...(await this.planDtoWithSections(active)), created_by_name: active.createdBy ? editors.get(active.createdBy) ?? null : null } : null,
       staff_acknowledged_at: ack?.acknowledged_at ?? null,
+      // Everyone looking after this home; the plan is shared by all of them (R1).
+      home: ctx.role === 'STAFF' ? undefined : await this.homeSummary(ctx.client.id),
       versions: versions.map((v) => ({
         id: v.id, version: v.version, status: v.status, created_at: v.createdAt, changes: v.changes,
         created_by_role: v.createdByRole, created_by_name: v.createdBy ? editors.get(v.createdBy) ?? null : null,
@@ -411,6 +612,21 @@ export class CarePlanService {
       created_by_role: p.createdByRole,
       // true / false set on the plan, null = automatic from the shift (24-hour or overnight → on).
       night_checks: typeof ((p.metadata ?? {}) as Record<string, unknown>).night_checks === 'boolean' ? ((p.metadata as Record<string, unknown>).night_checks as boolean) : null,
+      applied_routines: (((p.metadata ?? {}) as Record<string, unknown>).applied_routines ?? []) as AppliedRoutine[],
+    };
+  }
+
+  /** The plan with each item's times placed in Day or Night (R2), for the editors and the staff plan screen. */
+  async planDtoWithSections(p: CarePlan) {
+    const b = await this.bounds();
+    const slots = (x: PlanItem) => x.times.map((t) => ({ time: t, section: sectionOf(x, t, b), set_by_hand: !!x.sections?.[t] }));
+    const dto = this.planDto(p);
+    return {
+      ...dto,
+      medications: (p.medications as Med[]).map((m) => ({ ...m, slots: slots(m) })),
+      vitals: (dto.vitals as (Vital & { label?: string })[]).map((v) => ({ ...v, slots: slots(v) })),
+      activities: (p.activities as Activity[]).map((a) => ({ ...a, slots: slots(a) })),
+      section_bounds: b,
     };
   }
 
@@ -420,11 +636,24 @@ export class CarePlanService {
     if (!PLAN_WRITERS.includes(ctx.role)) throw new BadRequestException('Only the client or the RM writes the care plan.');
     this.access.assertCare(ctx);
 
-    const prev = await this.prisma.carePlan.findFirst({ where: { placementId, status: 'ACTIVE' } });
-    const parsed = await this.parsePlan({ series: ctx.staff.series, placementId }, body, prev);
+    // The plan is the home's (R1): written to every caregiver working there now.
+    const home = await this.homeCaregivers(ctx.client.id);
+    const homeHasSc = home.some((c) => c.series === StaffSeries.SKILLED_CARE);
+    const prev = (await this.adoptHomePlan(placementId)) ?? (await this.prisma.carePlan.findFirst({ where: { placementId, status: 'ACTIVE' } }));
+    const parsed = await this.parsePlan({ series: ctx.staff.series, placementId, homeHasSc }, body, prev);
     const changes = this.diff(prev, parsed);
     if (prev && !changes.length) return this.getPlan(user, placementId);
     await this.writeVersion(ctx, parsed, changes, user.id, ctx.role);
+    for (const c of home) {
+      if (c.placementId === placementId) continue;
+      const octx = await this.access.resolve({ id: '', role: 'ADMIN' }, c.placementId).catch(() => null);
+      if (!octx) continue;
+      const oprev = await this.prisma.carePlan.findFirst({ where: { placementId: c.placementId, status: 'ACTIVE' } });
+      const ochanges = this.diff(oprev, parsed);
+      if (oprev && !ochanges.length) continue;
+      // The family was already told once, by the save above.
+      await this.writeVersion(octx, parsed, oprev ? ochanges : changes, user.id, ctx.role, { notifyClient: false });
+    }
     return this.getPlan(user, placementId);
   }
 
@@ -445,7 +674,14 @@ export class CarePlanService {
     if (!CARE_SERIES.includes(ctx.staff.series)) return null;
     const existing = await this.prisma.carePlan.findFirst({ where: { placementId }, select: { id: true } });
     if (existing) return null;
-    const parsed = await this.parsePlan({ series: ctx.staff.series, placementId }, careNeeds, null, { allowEmpty: true });
+    // The home already has a plan (another caregiver works there): that one is theirs too (R1).
+    const adopted = await this.adoptHomePlan(placementId);
+    if (adopted) return adopted;
+    const home = await this.homeCaregivers(ctx.client.id);
+    const parsed = await this.parsePlan(
+      { series: ctx.staff.series, placementId, homeHasSc: home.some((c) => c.series === StaffSeries.SKILLED_CARE) },
+      careNeeds, null, { allowEmpty: true },
+    );
     // Patient details only: nothing for the staff to do yet, so no plan; the details stay on the booking.
     if (parsed.empty) return null;
     const changes = [{ type: 'CREATED', text: 'Care plan from your booking' }];
@@ -459,12 +695,19 @@ export class CarePlanService {
     changes: { type: string; text: string; medical?: boolean }[],
     actorId: string | null,
     actorRole: string,
+    opts: { notifyClient?: boolean; onlyIfNone?: boolean; copiedFrom?: string } = {},
   ) {
     const placementId = ctx.placement.id;
+    let existing: CarePlan | null = null;
     const created = await this.prisma.$transaction(async (tx) => {
       // One writer at a time per placement, so two saves can't both become ACTIVE.
       await tx.$queryRaw`SELECT id FROM placements WHERE id = ${placementId}::uuid FOR UPDATE`;
       const cur = await tx.carePlan.findFirst({ where: { placementId, status: 'ACTIVE' } });
+      // Copying the home's plan to a newcomer: someone else got there first.
+      if (cur && opts.onlyIfNone) {
+        existing = cur;
+        return cur;
+      }
       const last = await tx.carePlan.findFirst({ where: { placementId }, orderBy: { version: 'desc' }, select: { version: true } });
       if (cur) await tx.carePlan.update({ where: { id: cur.id }, data: { status: 'SUPERSEDED', supersededAt: new Date() } });
       return tx.carePlan.create({
@@ -486,10 +729,13 @@ export class CarePlanService {
           metadata: {
             medical_change: changes.some((c) => c.medical),
             ...(parsed.nightChecks !== null ? { night_checks: parsed.nightChecks } : {}),
+            ...(parsed.appliedRoutines?.length ? { applied_routines: parsed.appliedRoutines } : {}),
+            ...(opts.copiedFrom ? { copied_from: opts.copiedFrom } : {}),
           } as Prisma.InputJsonValue,
         },
       });
     });
+    if (existing) return existing as CarePlan;
 
     // Today's not-yet-done ticks move to the new plan; done ones stay as they were.
     // A pending tick that already has proof uploaded keeps its id (proof files
@@ -544,7 +790,7 @@ export class CarePlanService {
       { placement_id: placementId, plan_id: created.id, version: created.version, by_role: actorRole },
     );
     // The family must know when someone else changes their plan.
-    if (!byFamily) {
+    if (!byFamily && opts.notifyClient !== false) {
       await this.access.notify(
         [ctx.client.userId],
         'Your care plan was updated by HomeGenny',
@@ -560,12 +806,20 @@ export class CarePlanService {
 
   /** The tasks a plan schedules on `date`, each with its proof window. */
   private async rowsFor(plan: CarePlan, date: string) {
-    const windows = await this.settings.get('windows');
-    const rows: (Prisma.CareTaskCreateManyInput & { windowStart: Date; windowEnd: Date })[] = [];
+    const cfg = await this.settings.all();
+    const windows = cfg.windows;
+    const b: SectionBounds = { day_starts: cfg.day_starts, night_starts: cfg.night_starts };
+    const items = new Map<string, PlanItem>([
+      ...(plan.medications as Med[]).map((m) => [m.id, m] as const),
+      ...(plan.vitals as Vital[]).map((v) => [v.id, v] as const),
+      ...(plan.activities as Activity[]).map((a) => [a.id, a] as const),
+    ]);
+    const rows: (Prisma.CareTaskCreateManyInput & { windowStart: Date; windowEnd: Date; section: Section })[] = [];
     const base = { placementId: plan.placementId, planId: plan.id, taskDate: dbDate(date) };
     const push = (r: Omit<Prisma.CareTaskCreateManyInput, 'placementId' | 'planId' | 'taskDate'>, type: string, duration?: number) => {
       const w = computeWindow(type, date, r.scheduledTime, windows as Record<string, Window>, duration);
-      rows.push({ ...base, ...r, windowStart: w.start, windowEnd: w.end });
+      const section = sectionOfTask(r.sourceType, r.scheduledTime, items.get(r.sourceId), b);
+      rows.push({ ...base, ...r, section, windowStart: w.start, windowEnd: w.end });
     };
     for (const m of plan.medications as Med[]) {
       if (!medOnDate(m, date)) continue;
@@ -585,11 +839,17 @@ export class CarePlanService {
       }
     }
     // Night checks (D9): on a 24-hour or overnight duty unless the plan says otherwise.
+    // With routing (R2) "automatic" asks whether anyone in the home works nights;
+    // routing then gives each slot to whoever is on duty then.
     const nightSetting = ((plan.metadata ?? {}) as Record<string, unknown>).night_checks;
     let night = nightSetting === true;
     if (typeof nightSetting !== 'boolean') {
-      const pl = await this.prisma.placement.findUnique({ where: { id: plan.placementId }, select: { shiftHours: true, shiftStart: true, rateBasis: true } });
-      night = !!pl && coversNight(pl);
+      if (cfg.route_by_duty) {
+        night = onDutyToday(await this.homeCaregivers(plan.clientId, date)).some((c) => coversNight(c));
+      } else {
+        const pl = await this.prisma.placement.findUnique({ where: { id: plan.placementId }, select: { shiftHours: true, shiftStart: true, rateBasis: true } });
+        night = !!pl && coversNight(pl);
+      }
     }
     if (night) for (const t of NIGHT_SLOTS) push({ sourceType: 'NIGHT_CHECK', sourceId: 'NIGHT', scheduledTime: t, title: 'Night check' }, 'NIGHT_CHECK');
 
@@ -656,13 +916,74 @@ export class CarePlanService {
     );
   }
 
+  /**
+   * The plan's rows this caregiver does (R2): each to the one caregiver on duty
+   * at its time. A relief does nothing on a day it did not check in. With
+   * `care.route_by_duty` off, every caregiver gets every row, as before.
+   */
+  private async routed<T extends { sourceType: string; scheduledTime: string; section: Section }>(plan: CarePlan, date: string, rows: T[]): Promise<T[]> {
+    const cfg = await this.settings.all();
+    const home = await this.homeCaregivers(plan.clientId, date);
+    const me = home.find((c) => c.placementId === plan.placementId);
+    if (!me) return rows; // not an active caretaker placement: nothing to split
+    if (me.coversPlacementId && !me.onDutyToday) return [];
+    if (!cfg.route_by_duty) return rows;
+    const onDuty = onDutyToday(home);
+    if (!onDuty.some((c) => c.placementId === me.placementId)) return [];
+    const b = { day_starts: cfg.day_starts, night_starts: cfg.night_starts };
+    const autoNight = typeof ((plan.metadata ?? {}) as Record<string, unknown>).night_checks !== 'boolean';
+    return rows.filter((r) => {
+      const route = routeTask(onDuty, r.sourceType, r.scheduledTime, r.section, b);
+      if (!('placementId' in route) || route.placementId !== me.placementId) return false;
+      // An automatic night check goes only to someone known to be on duty then.
+      return !(r.sourceType === 'NIGHT_CHECK' && autoNight && route.viaFallback);
+    });
+  }
+
+  /** The home, as the family and office see it: who looks after it and when, and what nobody covers today. */
+  async homeSummary(clientId: string, date = istNow().date) {
+    const cfg = await this.settings.all();
+    const b = { day_starts: cfg.day_starts, night_starts: cfg.night_starts };
+    const home = await this.homeCaregivers(clientId, date);
+    const onDuty = onDutyToday(home);
+    const uncovered: { time: string; section: Section; type: string; item_id: string; title: string; reason: string }[] = [];
+    if (cfg.route_by_duty && onDuty.length) {
+      const plan = await this.prisma.carePlan.findFirst({
+        where: { placementId: { in: onDuty.map((c) => c.placementId) }, status: 'ACTIVE' },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (plan) {
+        for (const r of await this.rowsFor(plan, date)) {
+          const route = routeTask(onDuty, r.sourceType, r.scheduledTime, r.section, b);
+          if ('uncovered' in route) uncovered.push({ time: r.scheduledTime, section: r.section, type: r.sourceType, item_id: r.sourceId, title: r.title, reason: route.uncovered });
+        }
+      }
+    }
+    return {
+      section_bounds: b,
+      route_by_duty: cfg.route_by_duty,
+      caregivers: home.map((c) => ({
+        placement_id: c.placementId,
+        staff_id: c.staffId,
+        staff_name: c.staffName,
+        series: c.series,
+        duty: dutyLabel(dutyOf(c)),
+        relief: !!c.coversPlacementId,
+        covers_placement_id: c.coversPlacementId,
+        on_duty_today: onDuty.some((o) => o.placementId === c.placementId),
+      })),
+      uncovered: uncovered.sort((x, y) => x.time.localeCompare(y.time)),
+      warnings: homeWarnings(home),
+    };
+  }
+
   private async ensureTasks(plan: CarePlan, date: string) {
     // Meals and night checks whose window already closed are not created: a
     // plan written at noon (or the deploy) must not raise missed alerts for 02:00.
     // Nothing that is over before the placement starts is created (WP2.6).
     const now = Date.now();
     const careStart = await this.careStartOf(plan.placementId);
-    const rows = (await this.rowsFor(plan, date)).filter(
+    const rows = (await this.routed(plan, date, await this.rowsFor(plan, date))).filter(
       (r) => r.windowEnd.getTime() > careStart && (!['MEAL', 'NIGHT_CHECK'].includes(r.sourceType) || r.windowEnd.getTime() > now),
     );
     if (!rows.length) return;
@@ -762,6 +1083,7 @@ export class CarePlanService {
       item_id: t.sourceId,
       title: t.title,
       time: t.scheduledTime,
+      section: (t.section as Section | null) ?? sectionByClock(t.scheduledTime),
       status: t.status,
       value: t.value,
       out_of_range: t.outOfRange,
@@ -799,8 +1121,9 @@ export class CarePlanService {
    * (window 0/+30). Once a day per placement; never blocks the check-in.
    */
   async onCheckIn(placementId: string) {
-    const plan = await this.prisma.carePlan.findFirst({ where: { placementId, status: 'ACTIVE' } });
+    const plan = await this.adoptHomePlan(placementId);
     if (!plan) return null;
+    await this.reliefTakesOver(plan).catch((e) => this.logger.warn(`relief take-over ${placementId}: ${(e as Error).message}`));
     const now = istNow();
     const exists = await this.prisma.careTask.findFirst({ where: { placementId, taskDate: dbDate(now.date), sourceType: 'PATIENT_CHECKIN' }, select: { id: true } });
     if (exists) return exists.id;
@@ -813,6 +1136,36 @@ export class CarePlanService {
     });
     await this.events.log({ taskId: t.id, placementId, event: 'CREATED', actorRole: 'SYSTEM', payload: { source_type: 'PATIENT_CHECKIN', time: now.hhmm, reason: 'CHECK_IN' } });
     return t.id;
+  }
+
+  /**
+   * A relief caregiver checked in (R2): from now on today's tasks of the post it
+   * covers are theirs. Tasks still open with nothing recorded move over; what is
+   * done, or has proof, stays where it is.
+   */
+  private async reliefTakesOver(plan: CarePlan) {
+    const pl = await this.prisma.placement.findUnique({ where: { id: plan.placementId }, select: { coversPlacementId: true, clientId: true } });
+    if (!pl?.coversPlacementId) return 0;
+    const today = istNow().date;
+    const rows = await this.prisma.$queryRaw<{ id: string; title: string; scheduled_time: string }[]>`
+      UPDATE care_tasks t
+         SET placement_id = ${plan.placementId}::uuid, plan_id = ${plan.id}::uuid, updated_at = NOW()
+       WHERE t.placement_id = ${pl.coversPlacementId}::uuid
+         AND t.task_date = ${dbDate(today)}::date
+         AND t.status = 'PENDING' AND t.done_at IS NULL
+         AND COALESCE(t.window_end, NOW() + interval '1 minute') > NOW()
+         AND NOT EXISTS (SELECT 1 FROM care_files f WHERE f.task_id = t.id)
+         AND NOT EXISTS (
+           SELECT 1 FROM care_tasks o
+            WHERE o.placement_id = ${plan.placementId}::uuid AND o.task_date = t.task_date
+              AND o.source_type = t.source_type AND o.source_id = t.source_id AND o.scheduled_time = t.scheduled_time)
+       RETURNING t.id, t.title, t.scheduled_time`;
+    await this.events.logMany(rows.map((r) => ({
+      taskId: r.id, placementId: plan.placementId, event: 'MOVED' as const, actorRole: 'SYSTEM',
+      payload: { reason: 'RELIEF_ON_DUTY', from_placement_id: pl.coversPlacementId, title: r.title, time: r.scheduled_time },
+    })));
+    await this.ensureTasks(plan, today);
+    return rows.length;
   }
 
   /** What the app must collect for this task, and what it already has. */
@@ -836,11 +1189,11 @@ export class CarePlanService {
   }
 
   /** The checklist and report for one day — what the client and RM look at. */
-  async getDay(user: AuthUser, placementId: string, date?: string) {
+  async getDay(user: AuthUser, placementId: string, date?: string, opts: { skipHome?: boolean } = {}) {
     const ctx = await this.access.resolve(user, placementId);
     this.access.assertCare(ctx);
     const d = date ? parseDate(date) : istNow().date;
-    const plan = await this.prisma.carePlan.findFirst({ where: { placementId, status: 'ACTIVE' } });
+    const plan = ctx.active ? await this.adoptHomePlan(placementId) : await this.prisma.carePlan.findFirst({ where: { placementId, status: 'ACTIVE' } });
     if (plan && ctx.active && d === istNow().date) await this.ensureTasks(plan, d);
     await this.markMissed(placementId);
     const [tasks, report] = await Promise.all([
@@ -875,12 +1228,72 @@ export class CarePlanService {
         out_of_range: tasks.filter((t) => t.outOfRange).length,
         adherence_pct: dueCounted ? Math.round((count('DONE') / dueCounted) * 100) : null,
       },
+      // The same counts per section (R2), for the Day and Night tabs.
+      sections: Object.fromEntries((['DAY', 'NIGHT'] as Section[]).map((sec) => {
+        const ts = tasks.filter((t) => ((t.section as Section | null) ?? sectionByClock(t.scheduledTime)) === sec);
+        return [sec, { total: ts.length, done: ts.filter((t) => t.status === 'DONE').length, pending: ts.filter((t) => t.status === 'PENDING').length, missed: ts.filter((t) => t.status === 'MISSED').length }];
+      })),
+      section_bounds: await this.bounds(),
+      ...(ctx.role !== 'STAFF' && d === istNow().date && !opts.skipHome ? { home: await this.homeSummary(ctx.client.id, d) } : {}),
       tasks: tasks.map((t) => {
         const dto = this.taskDto(t, t.planId ? plans.get(t.planId) : null, { rules, files: filesOf(t.id) });
         // Proof the RM rejected is not shown to the family (QA R36, WP2.3).
         return ctx.role === 'CLIENT' ? { ...dto, review_note: null, ...(t.reviewStatus === 'REJECTED' ? { photo_file_ids: [] } : {}) } : dto;
       }),
       report: report ? this.reportDto(report) : null,
+    };
+  }
+
+  /**
+   * The whole home's day (R2): every caregiver's tasks in one list, each with
+   * who does it, split Day/Night, plus what nobody covers. For the family and
+   * the office; a caregiver sees only their own day.
+   */
+  async homeDay(user: AuthUser, placementId: string, date?: string) {
+    const ctx = await this.access.resolve(user, placementId);
+    this.access.assertCare(ctx);
+    if (ctx.role === 'STAFF') throw new BadRequestException('The whole-home view is for the family and the office. Your own tasks are under Today.');
+    const d = date ? parseDate(date) : istNow().date;
+    const home = await this.homeCaregivers(ctx.client.id, d);
+    // Caregivers who worked that day but have left since still show for a past day.
+    const past = await this.prisma.careTask.findMany({
+      where: { taskDate: dbDate(d), placement: { clientId: ctx.client.id } },
+      select: { placementId: true },
+      distinct: ['placementId'],
+    });
+    const ids = [...new Set([...home.map((c) => c.placementId), ...past.map((x) => x.placementId)])];
+    const names = new Map(home.map((c) => [c.placementId, c.staffName]));
+    const missingNames = ids.filter((id) => !names.has(id));
+    if (missingNames.length) {
+      const ps = await this.prisma.placement.findMany({ where: { id: { in: missingNames } }, select: { id: true, staffId: true } });
+      const st = await this.prisma.staffApplicant.findMany({ where: { id: { in: ps.map((p) => p.staffId) } }, select: { id: true, fullName: true } });
+      for (const p of ps) names.set(p.id, st.find((x) => x.id === p.staffId)?.fullName ?? '');
+    }
+    const tasks: Record<string, unknown>[] = [];
+    const days: { placement_id: string; staff_name: string; summary: unknown; report: unknown }[] = [];
+    for (const id of ids) {
+      // An RM sees the caregivers in their own scope only.
+      const day = await this.getDay(user, id, d, { skipHome: true }).catch(() => null);
+      if (!day) continue;
+      for (const t of day.tasks) tasks.push({ ...t, placement_id: id, staff_name: names.get(id) ?? null });
+      days.push({ placement_id: id, staff_name: names.get(id) ?? '', summary: day.summary, report: day.report });
+    }
+    tasks.sort((a, z) => String(a.time).localeCompare(String(z.time)));
+    const summary = await this.homeSummary(ctx.client.id, d);
+    return {
+      client: { id: ctx.client.id, name: ctx.client.customerName },
+      date: d,
+      section_bounds: summary.section_bounds,
+      caregivers: summary.caregivers,
+      warnings: summary.warnings,
+      // What nobody covers: only known for today (it depends on who is on duty).
+      uncovered: d === istNow().date ? summary.uncovered : [],
+      sections: Object.fromEntries((['DAY', 'NIGHT'] as Section[]).map((sec) => {
+        const ts = tasks.filter((t) => t.section === sec);
+        return [sec, { total: ts.length, done: ts.filter((t) => t.status === 'DONE').length, pending: ts.filter((t) => t.status === 'PENDING').length, missed: ts.filter((t) => t.status === 'MISSED').length }];
+      })),
+      per_caregiver: days,
+      tasks,
     };
   }
 
@@ -1231,12 +1644,22 @@ export class CarePlanService {
   @Cron(CronExpression.EVERY_HOUR)
   async sweep() {
     const today = istNow().date;
+    // One plan per home (R1): bring caregivers that differ in step, and give newcomers the home's plan.
+    const synced = await this.syncHomePlans().catch((e) => { this.logger.warn(`syncHomePlans: ${e.message}`); return 0; });
+    const orphans = await this.prisma.$queryRaw<{ id: string }[]>`
+      SELECT p.id FROM placements p
+        JOIN staff_applicants s ON s.id = p.staff_id
+       WHERE p.status IN ('TRIAL', 'CONFIRMED') AND s.series IN ('UNSKILLED_CARE', 'SKILLED_CARE')
+         AND NOT EXISTS (SELECT 1 FROM care_plans c WHERE c.placement_id = p.id AND c.status = 'ACTIVE')
+         AND EXISTS (SELECT 1 FROM care_plans c JOIN placements o ON o.id = c.placement_id
+                      WHERE c.client_id = p.client_id AND c.status = 'ACTIVE' AND o.status IN ('TRIAL', 'CONFIRMED'))`;
+    for (const o of orphans) await this.adoptHomePlan(o.id).catch((e) => this.logger.warn(`adoptHomePlan ${o.id}: ${e.message}`));
     const plans = await this.prisma.carePlan.findMany({
       where: { status: 'ACTIVE', placement: { status: { in: ACTIVE_PLACEMENT as never } } },
     });
     for (const p of plans) await this.ensureTasks(p, today).catch((e) => this.logger.warn(`ensureTasks ${p.id}: ${e.message}`));
     const t = await this.tick();
-    return { plans: plans.length, ...t };
+    return { plans: plans.length, synced, adopted: orphans.length, ...t };
   }
 
   private ticking = false;

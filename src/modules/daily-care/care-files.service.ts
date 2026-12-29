@@ -244,7 +244,17 @@ export class CareFilesService {
   async read(user: AuthUser, id: string) {
     const row = await this.prisma.careFile.findUnique({ where: { id } });
     if (!row) throw new NotFoundException('File not found.');
-    const ctx = await this.access.resolve(user, row.placementId);
+    const ctx = await this.access.resolve(user, row.placementId).catch(async (e) => {
+      // A prescription belongs to the home's plan (R1): every caregiver and RM of the home may open it.
+      if (row.kind !== 'PRESCRIPTION') throw e;
+      const pl = await this.prisma.placement.findUnique({ where: { id: row.placementId }, select: { clientId: true } });
+      const others = pl ? await this.prisma.placement.findMany({ where: { clientId: pl.clientId, id: { not: row.placementId } }, select: { id: true } }) : [];
+      for (const o of others) {
+        const c = await this.access.resolve(user, o.id).catch(() => null);
+        if (c) return c;
+      }
+      throw e;
+    });
     if (ctx.role === 'CLIENT') {
       // The family never sees a selfie or proof the RM rejected (QA R36, WP2.3).
       if (row.tag && SELFIE_TAGS.includes(row.tag)) throw new NotFoundException('File not found.');
@@ -254,6 +264,21 @@ export class CareFilesService {
       }
     }
     return { row, stream: await this.storage.read(row.storageKey) };
+  }
+
+  /** Like assertOwned, for files of any placement of the same home (the plan's prescriptions, R1). */
+  async assertOwnedInHome(placementId: string, ids: unknown, kind: string): Promise<string[]> {
+    const list = (Array.isArray(ids) ? ids : ids ? [ids] : []).map(String).filter(Boolean);
+    if (!list.length) return [];
+    const pl = await this.prisma.placement.findUnique({ where: { id: placementId }, select: { clientId: true } });
+    const rows = await this.prisma.careFile.findMany({
+      where: { id: { in: list }, kind, placement: { clientId: pl?.clientId ?? '00000000-0000-0000-0000-000000000000' } },
+      select: { id: true },
+    });
+    const ok = new Set(rows.map((r) => r.id));
+    const bad = list.filter((x) => !ok.has(x));
+    if (bad.length) throw new BadRequestException(`Unknown file id(s) for this home (${kind}): ${bad.join(', ')}`);
+    return [...new Set(list)];
   }
 
   /** Every id must be an uploaded file of this placement (of one of the given kinds, when given). */
