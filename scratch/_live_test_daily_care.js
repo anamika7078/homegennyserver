@@ -106,10 +106,12 @@ async function main() {
       made.staff.push(s.id);
       return { userId: u.id, staffId: s.id, phone };
     }
+    // Placed yesterday: since QA WP2.6 nothing over before a placement starts is
+    // created, and this suite checks a dose from two hours ago.
     async function place(staffId, clientId) {
       const { rows: [p] } = await db.query(
         `INSERT INTO placements (id, staff_id, client_id, branch_id, rm_id, status, placement_type, shift_hours, trial_start_date, created_at, updated_at)
-         VALUES (gen_random_uuid(), $1, $2, $3, $4, 'CONFIRMED', 'PERMANENT', 12, CURRENT_DATE, NOW(), NOW()) RETURNING id`,
+         VALUES (gen_random_uuid(), $1, $2, $3, $4, 'CONFIRMED', 'PERMANENT', 12, CURRENT_DATE - 1, NOW() - interval '1 day', NOW()) RETURNING id`,
         [staffId, clientId, HQ, rm.id],
       );
       made.placements.push(p.id);

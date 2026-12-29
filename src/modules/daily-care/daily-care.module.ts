@@ -18,6 +18,8 @@ import { ScoreService } from './score.service';
 import { AuditReportService } from './audit-report.service';
 import { RemarksService } from './remarks.service';
 import { RoutinesService } from './routines.service';
+import { SiteReadinessService } from './site-readiness.service';
+import { HandoverService } from './handover.service';
 import {
   AdminCareSettingsController,
   AdminCareScoresController,
@@ -37,7 +39,7 @@ import {
 @Module({
   imports: [RightToRefuseModule, PushModule, HealthModule],
   controllers: [AdminCareSettingsController, AdminCareScoresController, PlacementCareController, CareRemarksController, CareRoutinesController, AdminCareRoutinesController, CareFilesController, ClientCareController, StaffCareController, RmCareController, DishesController, RmCheckinsController],
-  providers: [CareAccessService, CareFilesService, CarePlanService, CookService, InstructionsService, ClientUpdatesService, MenuCatalogService, CheckinsService, CareSettingsService, CareEventsService, ProofService, ReviewService, ScoreService, AuditReportService, RemarksService, RoutinesService],
+  providers: [CareAccessService, CareFilesService, CarePlanService, CookService, InstructionsService, ClientUpdatesService, MenuCatalogService, CheckinsService, CareSettingsService, CareEventsService, ProofService, ReviewService, ScoreService, AuditReportService, RemarksService, RoutinesService, SiteReadinessService, HandoverService],
   exports: [CareAccessService, CareFilesService, CookService, CarePlanService, CareSettingsService, CareEventsService, ProofService],
 })
 export class DailyCareModule {}

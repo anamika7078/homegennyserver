@@ -466,8 +466,48 @@ async function main() {
     if (!gT) gT = await login(G.phone, G.password);
     const withVital = await req('POST', '/admin/care-routines', { token: adminT, body: { name: `Pulse only ${tag}`, active: true, items: { vitals: [{ type: 'PULSE', times: ['09:00'] }], activities: [{ type: 'WALK', times: ['10:00'] }] } } });
     made.routines.push(withVital.body?.id);
+    const based = await req('POST', `/care/placements/${pDay}/plan/routine-draft`, { token: aT, body: { routine_ids: [withVital.body?.id], base: { activities: [{ type: 'OTHER', title: 'Typed but not saved', times: ['11:00'] }] } } });
+    check('a draft can start from the editor\'s unsaved plan (base)', ok2xx(based) && based.body?.draft?.activities?.some((a) => a.title === 'Typed but not saved') && based.body.draft.vitals.some((v) => v.type === 'PULSE') && (based.body.draft.medications ?? []).length === 0, based.body?.draft);
     const gDraft2 = await req('POST', `/care/placements/${pG}/plan/routine-draft`, { token: gT, body: { routine_ids: [withVital.body?.id] } });
     check('UC-only home: the routine\'s checks are left out, with a warning', ok2xx(gDraft2) && !(gDraft2.body?.draft?.vitals ?? []).length && /Skilled Caretaker/.test((gDraft2.body?.warnings ?? [])[0] ?? '') && gDraft2.body.draft.activities.length === 1, gDraft2.body);
+
+    // ── R6: handover notes ───────────────────────────────────────────────────
+    console.log('\nR6 — shift handover notes');
+    const ho = await req('POST', '/staff/care/handovers', { token: dayT, body: { placement_id: pDay, text: 'Ate little at lunch. BP 150/95 at 4 pm, told the family.' } });
+    check('day nurse leaves a handover note', ok2xx(ho) && ho.body?.mine === true && ['DAY', 'NIGHT'].includes(ho.body?.section), msg(ho) || ho.body);
+    check('empty note refused', (await req('POST', '/staff/care/handovers', { token: dayT, body: { placement_id: pDay, text: ' ' } })).status === 400);
+    check('a note of over 1000 characters refused', (await req('POST', '/staff/care/handovers', { token: dayT, body: { placement_id: pDay, text: 'x'.repeat(1001) } })).status === 400);
+    check('the family cannot write one', (await req('POST', '/staff/care/handovers', { token: aT, body: { placement_id: pDay, text: 'x' } })).status === 403);
+    check('the night nurse is told', (await notesOf(nightNurse.userId, 'CARE_HANDOVER')).length === 1);
+    const nt = await req('GET', '/staff/care/today', { token: nightT });
+    const nh = nt.body?.placements?.find((x) => x.placement_id === pNight)?.handover;
+    check('the note is at the top of the night nurse\'s Today', nh?.id === ho.body?.id && nh?.from?.name === 'Asha Day Nurse', nh);
+    const dt = await req('GET', '/staff/care/today', { token: dayT });
+    check('…not on the writer\'s own Today', dt.body?.placements?.find((x) => x.placement_id === pDay)?.handover === null);
+    const hr = await req('POST', `/staff/care/handovers/${ho.body?.id}/read`, { token: nightT });
+    check('night nurse marks it read', ok2xx(hr) && hr.body?.is_read === true, msg(hr) || hr.body);
+    const nt2 = await req('GET', '/staff/care/today', { token: nightT });
+    check('…and it leaves her Today', nt2.body?.placements?.find((x) => x.placement_id === pNight)?.handover === null);
+    const fh = await req('GET', `/care/placements/${pDay}/handovers`, { token: aT });
+    check('the family reads every note, with who read it', fh.body?.count === 1 && fh.body?.items?.[0]?.read_by?.[0]?.staff_name === 'Neha Night Nurse', fh.body);
+    const hd2 = await req('GET', `/care/placements/${pDay}/home-day`, { token: rmT });
+    check('the whole-home day shows the note', (hd2.body?.handovers ?? []).length === 1 && hd2.body.handovers[0].from.name === 'Asha Day Nurse', hd2.body?.handovers);
+    const strangerT = await login(bNurse.phone);
+    check('a caregiver of another home cannot mark it read', (await req('POST', `/staff/care/handovers/${ho.body?.id}/read`, { token: strangerT })).status === 404);
+
+    // ── R7: home pin readiness ───────────────────────────────────────────────
+    console.log('\nR7 — home pin readiness');
+    await db.query(`UPDATE finance_customers SET lat = NULL, lng = NULL WHERE id = $1`, [B.customerId]);
+    const sr = await req('GET', '/rm/care/site-readiness', { token: rmT });
+    const row = (pid) => (sr.body?.items ?? []).find((i) => i.placement_id === pid);
+    check('RM gets the readiness list', ok2xx(sr) && typeof sr.body?.switch_on === 'boolean' && sr.body?.far_meters > 0, msg(sr));
+    check('a home with no pin shows NO_PIN, with what to do', row(pB)?.status === 'NO_PIN' && /home location/.test(row(pB)?.what_to_do ?? ''), row(pB));
+    check('a caregiver who checked in at the pin is OK', row(pERel)?.status === 'OK' && row(pERel)?.median_distance_m === 0, row(pERel));
+    check('no check-ins yet: cannot tell', row(pDay)?.status === 'NO_CHECKINS', row(pDay));
+    const farShift = await db.query(`UPDATE shift_logs SET metadata = jsonb_set(metadata, '{check_in_distance_m}', '2500') WHERE placement_id = $1 RETURNING id`, [pERel]);
+    const sr2 = await req('GET', '/rm/care/site-readiness', { token: rmT });
+    check('check-ins far from the pin show FAR', farShift.rowCount === 1 && (sr2.body?.items ?? []).find((i) => i.placement_id === pERel)?.status === 'FAR', (sr2.body?.items ?? []).find((i) => i.placement_id === pERel));
+    check('families cannot open it', (await req('GET', '/rm/care/site-readiness', { token: aT })).status === 403);
   } finally {
     // Settings back as they were.
     for (const s of settingsBefore) await db.query(`UPDATE system_settings SET value = $2::jsonb WHERE key = $1`, [s.key, JSON.stringify(s.value)]).catch(() => {});

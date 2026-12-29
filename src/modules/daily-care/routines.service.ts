@@ -153,6 +153,8 @@ export class RoutinesService {
    * shows it; the family changes it and saves with PUT plan, sending
    * `applied_routines` so the plan remembers where it came from.
    *
+   * `base` (optional) is the editor's unsaved plan; without it the saved plan is used.
+   *
    * Merging: a check of a type the plan already has gains the routine's times;
    * an activity with the same type and title gains its times; anything else is
    * added. Dos/don'ts lines are appended unless already there.
@@ -169,8 +171,9 @@ export class RoutinesService {
     const inactive = routines.filter((r) => !r.active);
     if (inactive.length) throw new BadRequestException(`Not available yet: ${inactive.map((r) => r.name).join(', ')}.`);
 
-    const plan = await this.care.getPlan(user, placementId);
-    const base = (plan.plan ?? {}) as Record<string, unknown>;
+    // `base`: the editor's unsaved plan, so picking a routine keeps what was typed; else the saved plan.
+    const sentBase = body?.base && typeof body.base === 'object' && !Array.isArray(body.base) ? (body.base as Record<string, unknown>) : null;
+    const base = sentBase ?? (((await this.care.getPlan(user, placementId)).plan ?? {}) as Record<string, unknown>);
     const home = await this.care.homeCaregivers(ctx.client.id);
     const canTakeReadings = home.some((c) => c.series === StaffSeries.SKILLED_CARE);
     // Strip what only the server adds (labels, slots, remarks), so the draft saves as-is.

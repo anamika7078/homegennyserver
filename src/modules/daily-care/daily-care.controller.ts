@@ -23,6 +23,8 @@ import { istNow, parseDate } from './care-access.service';
 import { AuditReportService } from './audit-report.service';
 import { RemarksService } from './remarks.service';
 import { RoutinesService } from './routines.service';
+import { SiteReadinessService } from './site-readiness.service';
+import { HandoverService } from './handover.service';
 
 type Req = { user: AuthUser };
 const ALL = [UserRole.CLIENT, UserRole.STAFF, UserRole.RM, UserRole.BM, UserRole.ADMIN];
@@ -48,11 +50,20 @@ export class PlacementCareController {
     private readonly auditReport: AuditReportService,
     private readonly remarks: RemarksService,
     private readonly routines: RoutinesService,
+    private readonly handovers: HandoverService,
   ) {}
+
+  @Get('handovers')
+  @ApiOperation({ summary: "R6: the home's shift handover notes (family/office: default last 7 days, max 31, with read_by; caregiver: last 3 days with is_read)" })
+  @ApiQuery({ name: 'from', required: false })
+  @ApiQuery({ name: 'to', required: false })
+  listHandovers(@Req() req: Req, @Param('pid') pid: string, @Query() q: { from?: string; to?: string }) {
+    return this.handovers.forHome(req.user, pid, q.from, q.to);
+  }
 
   @Post('plan/routine-draft')
   @ApiOperation({ summary: 'Family or office: the care plan with these routines added (R4) — NOT saved. Show it in the editor, let them change it, then PUT plan with the draft (it carries applied_routines).' })
-  @ApiBody({ schema: { type: 'object', example: { routine_ids: ['<routine id>'] } } })
+  @ApiBody({ schema: { type: 'object', example: { routine_ids: ['<routine id>'], base: '(optional) the unsaved plan from the editor, same shape as PUT plan' } } })
   routineDraft(@Req() req: Req, @Param('pid') pid: string, @Body() body: Record<string, unknown>) {
     return this.routines.draft(req.user, pid, body);
   }
@@ -449,12 +460,26 @@ export class CareRemarksController {
 @Controller({ path: 'staff/care', version: '1' })
 export class StaffCareController {
   constructor(
+    private readonly handovers: HandoverService,
     private readonly care: CarePlanService,
     private readonly cook: CookService,
     private readonly instructions: InstructionsService,
     private readonly updates: ClientUpdatesService,
     private readonly score: ScoreService,
   ) {}
+
+  @Post('handovers')
+  @ApiOperation({ summary: 'R6: leave a handover note for the next caregiver: { placement_id, text, section? } (section defaults to now by the clock)' })
+  @ApiBody({ schema: { type: 'object', example: { placement_id: '<placement id>', text: 'Ate little at lunch. BP 150/95 at 4 pm, told the family.' } } })
+  createHandover(@Req() req: Req, @Body() body: Record<string, unknown>) {
+    return this.handovers.create(req.user, body);
+  }
+
+  @Post('handovers/:id/read')
+  @ApiOperation({ summary: 'R6: mark a handover note read' })
+  readHandover(@Req() req: Req, @Param('id') id: string) {
+    return this.handovers.markRead(req.user, id);
+  }
 
   @Get('today')
   @ApiOperation({ summary: "Caretaker: today's checklist and report for each active placement" })
@@ -582,7 +607,14 @@ export class RmCareController {
     private readonly cook: CookService,
     private readonly review: ReviewService,
     private readonly score: ScoreService,
+    private readonly readiness: SiteReadinessService,
   ) {}
+
+  @Get('site-readiness')
+  @ApiOperation({ summary: 'R7: before the "tasks only at the house" switch goes on — homes with no saved pin, or whose check-ins are mostly far from it (14 days)' })
+  siteReadiness(@Req() req: Req) {
+    return this.readiness.report(req.user);
+  }
 
   @Get('staff/:staffId/accountability')
   @ApiOperation({ summary: "One staff member's score per day per household, flagged tasks and the RM's decisions. Max 31 days." })

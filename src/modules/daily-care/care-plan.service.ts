@@ -1322,6 +1322,9 @@ export class CarePlanService {
       })),
       per_caregiver: days,
       tasks,
+      // The day's shift handover notes (R6).
+      handovers: (await this.prisma.careHandover.findMany({ where: { clientId: ctx.client.id, shiftDate: dbDate(d) }, orderBy: { createdAt: 'asc' } }))
+        .map((h) => ({ id: h.id, from: { staff_id: h.staffId, name: home.find((c) => c.staffId === h.staffId)?.staffName ?? null }, section: h.section, text: h.text, created_at: h.createdAt })),
     };
   }
 
@@ -1610,9 +1613,24 @@ export class CarePlanService {
         report: day.report,
         // Remarks from the family / office not yet marked read (R3).
         unread_remarks: (await this.remarks.list(user, placement.id)).unread,
+        // The newest handover note from another caregiver not yet read (R6).
+        handover: await this.latestHandover(placement.clientId, staff.id),
       });
     }
     return { date: istNow().date, placements: out };
+  }
+
+  /** R6, read here so the Today screen needs no second call (HandoverService owns the rest). */
+  private async latestHandover(clientId: string, staffId: string) {
+    const rows = await this.prisma.careHandover.findMany({
+      where: { clientId, staffId: { not: staffId }, shiftDate: { gte: dbDate(addDays(istNow().date, -3)) } },
+      orderBy: { createdAt: 'desc' },
+      take: 10,
+    });
+    const r = rows.find((h) => !(Array.isArray(h.readBy) ? (h.readBy as { staff_id: string }[]) : []).some((x) => x.staff_id === staffId));
+    if (!r) return null;
+    const from = await this.prisma.staffApplicant.findUnique({ where: { id: r.staffId }, select: { fullName: true } });
+    return { id: r.id, placement_id: r.placementId, from: { staff_id: r.staffId, name: from?.fullName ?? '' }, date: dateStr(r.shiftDate), section: r.section, text: r.text, created_at: r.createdAt, mine: false, is_read: false };
   }
 
   // ── Daily report ──────────────────────────────────────────────────────────

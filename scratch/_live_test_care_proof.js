@@ -165,7 +165,7 @@ async function main() {
     async function place(staffId, clientId) {
       const { rows: [p] } = await db.query(
         `INSERT INTO placements (id, staff_id, client_id, branch_id, rm_id, status, placement_type, shift_hours, trial_start_date, created_at, updated_at)
-         VALUES (gen_random_uuid(), $1, $2, $3, $4, 'CONFIRMED', 'PERMANENT', 24, CURRENT_DATE, NOW(), NOW()) RETURNING id`,
+         VALUES (gen_random_uuid(), $1, $2, $3, $4, 'CONFIRMED', 'PERMANENT', 24, CURRENT_DATE - 1, NOW() - interval '1 day', NOW()) RETURNING id`,
         [staffId, clientId, HQ, rm.id],
       );
       made.placements.push(p.id);
@@ -201,7 +201,7 @@ async function main() {
       const nullable = (await db.query(`SELECT is_nullable FROM information_schema.columns WHERE table_name = 'care_tasks' AND column_name = 'plan_id'`)).rows[0]?.is_nullable;
       check('care_tasks.plan_id is nullable', nullable === 'YES', nullable);
       const nSettings = Number((await db.query(`SELECT count(*) FROM system_settings WHERE key LIKE 'care.%'`)).rows[0].count);
-      check('the 12 care.* settings are seeded', nSettings === 12, nSettings);
+      check('the 15 care.* settings are seeded (12 + day/night/routing)', nSettings === 15, nSettings);
 
       console.log('\nC0 · audit events from the existing task actions');
       const m = nowMin();
@@ -293,7 +293,7 @@ async function main() {
       console.log('\nC0 · Admin care settings');
       const g = await req('GET', '/admin/care-settings', { token: adminT });
       settingsBefore = Object.fromEntries((g.body?.settings ?? []).map((s) => [s.key, s.value]));
-      check('Admin reads the 12 settings', g.status === 200 && (g.body?.settings ?? []).length === 12, { status: g.status, n: g.body?.settings?.length });
+      check('Admin reads the 15 settings', g.status === 200 && (g.body?.settings ?? []).length === 15, { status: g.status, n: g.body?.settings?.length });
       check('both rollout flags start off', settingsBefore.proof_required === false && settingsBefore.allergy_required === false, settingsBefore);
       for (const [who, t] of [['RM', rmT], ['staff', scT], ['client', clientT]]) {
         const r = await req('GET', '/admin/care-settings', { token: t });
@@ -497,7 +497,12 @@ async function main() {
     if (runs('C2')) {
       console.log('\nC2 · medicine frequency');
       const nurse = await staffWithLogin('SKILLED_CARE', 'Calendar Nurse', 5);
-      const p2 = await place(nurse.staffId, cust.customerId);
+      // Its own home: since one plan per home (CARE_ROUTINES_PLAN R1) a second 24-hour
+      // caregiver in the same home would share the plan and the first one gets the tasks.
+      const ccust = await createCustomer(db, 'Cal');
+      made.customers.push(ccust);
+      const p2 = await place(nurse.staffId, ccust.customerId);
+      const calT = await login(db, ccust.phone, [ccust.password]);
       const nurseT = await login(db, nurse.phone, [PW]);
       const todayIst = ist().toISOString().slice(0, 10);
       const dayOff = (n) => new Date(Date.parse(todayIst) + n * 86_400_000).toISOString().slice(0, 10);
@@ -505,16 +510,16 @@ async function main() {
       const otherDay = (isoToday % 7) + 1;
       const later = hhmm(Math.min(nowMin() + 120, 23 * 60 + 50));
       const med = (name, extra = {}) => ({ name, dose: '1 tablet', times: [later], ...extra });
-      const bad1 = await req('PUT', `/care/placements/${p2}/plan`, { token: clientT, body: { medications: [med('X', { frequency: 'WEEKLY' })] } });
+      const bad1 = await req('PUT', `/care/placements/${p2}/plan`, { token: calT, body: { medications: [med('X', { frequency: 'WEEKLY' })] } });
       check('WEEKLY without days_of_week is refused', bad1.status === 400 && /days_of_week/.test(msg(bad1)), msg(bad1));
-      const bad2 = await req('PUT', `/care/placements/${p2}/plan`, { token: clientT, body: { medications: [med('X', { frequency: 'ALTERNATE' })] } });
+      const bad2 = await req('PUT', `/care/placements/${p2}/plan`, { token: calT, body: { medications: [med('X', { frequency: 'ALTERNATE' })] } });
       check('ALTERNATE without start_date is refused', bad2.status === 400 && /start_date/.test(msg(bad2)), msg(bad2));
-      const bad3 = await req('PUT', `/care/placements/${p2}/plan`, { token: clientT, body: { medications: [med('X', { frequency: 'MONTHLY' })] } });
+      const bad3 = await req('PUT', `/care/placements/${p2}/plan`, { token: calT, body: { medications: [med('X', { frequency: 'MONTHLY' })] } });
       check('an unknown frequency is refused', bad3.status === 400, bad3.status);
-      const bad4 = await req('PUT', `/care/placements/${p2}/plan`, { token: clientT, body: { medications: [med('X', { frequency: 'WEEKLY', days_of_week: [0, 8] })] } });
+      const bad4 = await req('PUT', `/care/placements/${p2}/plan`, { token: calT, body: { medications: [med('X', { frequency: 'WEEKLY', days_of_week: [0, 8] })] } });
       check('days outside 1–7 are refused', bad4.status === 400, bad4.status);
       const cal = await req('PUT', `/care/placements/${p2}/plan`, {
-        token: clientT,
+        token: calT,
         body: {
           medications: [
             med('Daily-A'),
@@ -530,7 +535,7 @@ async function main() {
       const stored = cal.body?.plan?.medications ?? [];
       check('daily stores no frequency (old plans do not read as changed)', stored.find((m) => m.name === 'Daily-A') && !('frequency' in stored.find((m) => m.name === 'Daily-A')));
       check('weekly days are stored as numbers', JSON.stringify(stored.find((m) => m.name === 'Weekly-other')?.days_of_week) === JSON.stringify([otherDay]), stored.find((m) => m.name === 'Weekly-other'));
-      const titles = ((await req('GET', `/care/placements/${p2}/day`, { token: clientT })).body?.tasks ?? []).filter((t) => t.type !== 'NIGHT_CHECK').map((t) => t.title.split(' ')[0]);
+      const titles = ((await req('GET', `/care/placements/${p2}/day`, { token: calT })).body?.tasks ?? []).filter((t) => t.type !== 'NIGHT_CHECK').map((t) => t.title.split(' ')[0]);
       check("today's list: daily, weekly-today, alternate on even days only",
         JSON.stringify(titles.sort()) === JSON.stringify(['Alt-start-2-days-ago', 'Alt-start-today', 'Daily-A', 'Weekly-today']), titles);
 
@@ -559,10 +564,10 @@ async function main() {
       check('…and is told whether push is on', typeof reg.body?.push_enabled === 'boolean', reg.body);
       const shortTok = await req('POST', '/me/device-token', { token: nurseT, body: { token: 'abc' } });
       check('a junk token is refused', shortTok.status === 400, shortTok.status);
-      const moved = await req('POST', '/me/device-token', { token: clientT, body: { token: tok, platform: 'IOS' } });
+      const moved = await req('POST', '/me/device-token', { token: calT, body: { token: tok, platform: 'IOS' } });
       const owner = (await db.query(`SELECT user_id, platform, revoked_at FROM device_tokens WHERE token = $1`, [tok])).rows[0];
       check('the same install logging in as someone else moves the token', (moved.status === 201 || moved.status === 200) && owner?.user_id === cust.portalUserId && owner?.platform === 'IOS', owner);
-      const unreg = await req('DELETE', '/me/device-token', { token: clientT, body: { token: tok } });
+      const unreg = await req('DELETE', '/me/device-token', { token: calT, body: { token: tok } });
       const after = (await db.query(`SELECT revoked_at FROM device_tokens WHERE token = $1`, [tok])).rows[0];
       check('logout revokes it', unreg.status === 200 && unreg.body?.removed === 1 && !!after?.revoked_at, { status: unreg.status, body: unreg.body });
       await db.query(`DELETE FROM device_tokens WHERE token = $1`, [tok]);
@@ -623,7 +628,7 @@ async function main() {
       const al = await req('GET', '/rm/care/alerts', { token: rmT });
       check('/rm/care/alerts lists the missed dose', al.status === 200 && (al.body?.items ?? []).some((i) => i.task_id === at31 && i.staff_name === 'Calendar Nurse'), { status: al.status, n: al.body?.count });
       check('…but not the missed activity', !(al.body?.items ?? []).some((i) => i.task_id === actClosed));
-      const alC = await req('GET', '/rm/care/alerts', { token: clientT });
+      const alC = await req('GET', '/rm/care/alerts', { token: calT });
       check('a client cannot open the alerts (403)', alC.status === 403, alC.status);
 
       const r1 = await waitFor('reminder 1', async () => {
@@ -644,7 +649,7 @@ async function main() {
       const reminded = (await db.query(`SELECT payload FROM care_task_events WHERE task_id = $1 AND event = 'REMINDED' ORDER BY at`, [dueNow])).rows.map((r) => r.payload?.channel);
       check('…each with a REMINDED event', JSON.stringify(reminded) === JSON.stringify(['IN_APP+PUSH', 'PUSH']), reminded);
 
-      const ackC = await req('POST', `/staff/care/tasks/${dueNow}/ack`, { token: clientT });
+      const ackC = await req('POST', `/staff/care/tasks/${dueNow}/ack`, { token: calT });
       check('a client cannot ack (403)', ackC.status === 403, ackC.status);
       const ack = await req('POST', `/staff/care/tasks/${dueNow}/ack`, { token: nurseT });
       check('the caretaker acks the reminder', (ack.status === 201 || ack.status === 200) && !!ack.body?.acknowledged_at && ack.body?.reminder_count === 2, { status: ack.status, msg: msg(ack), b: ack.body });
