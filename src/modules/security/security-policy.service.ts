@@ -26,7 +26,7 @@ export const ALL_ROLES = Object.values(UserRole) as UserRole[];
  * STAFF and CLIENT by OTP, RM by password. Making them use 2FA would lock them
  * out of the app, so they cannot be put in the 2FA list until the app supports it.
  */
-export const APP_LOGIN_ROLES: UserRole[] = ['STAFF', 'CLIENT', 'RM'];
+export const APP_LOGIN_ROLES: UserRole[] = ['STAFF', 'CLIENT', 'RM', 'EMPLOYEE'];
 export const TWO_FA_ELIGIBLE_ROLES = ALL_ROLES.filter((r) => !APP_LOGIN_ROLES.includes(r));
 
 export const DEFAULT_POLICY: SecurityPolicy = {

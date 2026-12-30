@@ -38,6 +38,8 @@ import { RolesGuard } from '../auth/guards/roles.guard';
 import { Roles, UserRole } from '../auth/decorators/roles.decorator';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { UserProvisioningService } from '../auth/user-provisioning.service';
+import { EmployeeMasterService } from '../hrms/employee-master.service';
+import { SETTABLE_EMPLOYEE_STATUSES } from '../../common/hr/employee-status';
 
 @ApiTags('Employees')
 @ApiBearerAuth()
@@ -49,6 +51,7 @@ export class EmployeesController {
     private readonly profile: EmployeeProfileService,
     private readonly payslips: EmployeePayslipService,
     private readonly userProvisioning: UserProvisioningService,
+    private readonly master: EmployeeMasterService,
   ) {}
 
   @Get()
@@ -166,7 +169,12 @@ export class EmployeesController {
       'STAFF account linked to this employee (and its synced staff_applicants row) — ' +
       'default password unless the request supplies one.',
   })
-  async create(@Body() body: any) {
+  async create(@Body() body: any, @Req() req: { user: { id: string; role: string } }) {
+    // HRMS P1: office staff (and, with an audited override reason, field staff)
+    // are created directly; a pipeline candidate still comes in by staffApplicantId.
+    if (!body?.staffApplicantId) {
+      return this.master.create(req.user, body ?? {});
+    }
     // Basic validation
     if (!body.fullName || !body.mobile || !body.dateOfBirth || !body.gender || !body.address || !body.city || !body.state || !body.pincode || !body.joiningDate || !body.branchId || !body.categoryId || !body.department || !body.designation || !body.employmentType || body.salary === undefined) {
       throw new BadRequestException('Missing required fields for employee creation');
@@ -201,18 +209,30 @@ export class EmployeesController {
   @Put(':id')
   @Roles(UserRole.HR, UserRole.ADMIN)
   @ApiOperation({ summary: 'Update employee information' })
-  async update(@Param('id') id: string, @Body() body: any) {
-    return this.service.update(id, body);
+  async update(@Param('id') id: string, @Body() body: any, @Req() req: { user: { id: string; role: string } }) {
+    // HRMS P1: every edit goes through the master (job history, audit,
+    // maker-checker). A salary or status change needs a reason.
+    const b = { ...(body ?? {}) };
+    if (b.status === 'Inactive') b.status = 'Suspended';
+    if (b.status === 'Resigned' || b.status === 'Exited') throw new BadRequestException('Use the exit flow (POST /employees/:id/exit) for an employee who leaves.');
+    return this.master.update(req.user, id, b);
   }
 
   @Patch(':id/status')
   @Roles(UserRole.HR, UserRole.ADMIN)
   @ApiOperation({ summary: 'Activate, deactivate, or resign employee' })
-  async toggleStatus(@Param('id') id: string, @Body('status') status: string) {
-    if (!['Active', 'Inactive', 'Resigned'].includes(status)) {
-      throw new BadRequestException('Invalid status value. Must be Active, Inactive, or Resigned');
+  async toggleStatus(
+    @Param('id') id: string,
+    @Body() body: { status?: string; reason?: string; effectiveFrom?: string },
+    @Req() req: { user: { id: string; role: string } },
+  ) {
+    // HRMS P1 lifecycle; Inactive (older screens) means Suspended now, and an
+    // exit has its own flow.
+    const status = body?.status === 'Inactive' ? 'Suspended' : String(body?.status ?? '');
+    if (!SETTABLE_EMPLOYEE_STATUSES.includes(status)) {
+      throw new BadRequestException(`status must be one of ${SETTABLE_EMPLOYEE_STATUSES.join(', ')}. Use the exit flow for an employee who leaves.`);
     }
-    return this.service.toggleStatus(id, status);
+    return this.master.setStatus(req.user, id, status, body?.reason || 'Status changed on the HR employee screen', body?.effectiveFrom);
   }
 
   @Post(':id/exit')

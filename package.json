@@ -50,8 +50,9 @@
     "test:approval-terms": "node scratch/_live_test_approval_terms.js",
     "migrate:care-routines": "node scratch/_care_routines_migration.js",
     "migrate:hrms-p0": "node scratch/_hrms_p0_migration.js",
+    "migrate:hrms-p1": "node scratch/_hrms_p1_migration.js",
     "test:care-routines": "node scratch/_live_test_care_routines.js",
-    "test:hrms": "node scratch/_live_test_hrms_p0.js"
+    "test:hrms": "node scratch/_live_test_hrms_p0.js && node -e \"console.log('cooling down for the auth rate limit (5 logins/60s)...');setTimeout(()=>{},65000)\" && node scratch/_live_test_hrms_p1.js"
   },
   "dependencies": {
     "@google-cloud/logging": "^11.0.0",

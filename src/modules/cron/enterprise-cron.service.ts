@@ -9,6 +9,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { PayrollService } from '../payroll/payroll.service';
 import { ConsolidatedInvoiceService } from '../finance/invoice/consolidated-invoice.service';
 import { FinanceOversightService } from '../finance/invoice/finance-oversight.service';
+import { ACTIVE_EMPLOYEE_STATUSES } from '../../common/hr/employee-status';
 
 @Injectable()
 export class EnterpriseCronService {
@@ -511,7 +512,7 @@ export class EnterpriseCronService {
 
     // Fetch all active employees
     const employees = await this.prisma.employee.findMany({
-      where: { deletedAt: null, status: 'Active' },
+      where: { deletedAt: null, status: { in: ACTIVE_EMPLOYEE_STATUSES } },
     });
 
     for (const emp of employees) {

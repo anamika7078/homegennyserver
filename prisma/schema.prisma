@@ -83,6 +83,10 @@ model User {
   employeeProfile    Employee?
   staffApplicant     StaffApplicant?  @relation("StaffApplicantUser")
   sessions           UserSession[]
+  reportsTo          Employee[]       @relation("EmployeeReportingManager")
+  functionalReports  Employee[]       @relation("EmployeeFunctionalManager")
+  hrbpFor            Employee[]       @relation("EmployeeHrbp")
+  headOfDepartments  Department[]     @relation("DepartmentHead")
   staffRequestsAssigned  StaffRequest[]          @relation("StaffRequestRm")
   staffRequestsCreated   StaffRequest[]          @relation("StaffRequestCreator")
   staffRequestCandidates StaffRequestCandidate[] @relation("StaffRequestCandidateAdder")
@@ -1482,6 +1486,8 @@ model Role {
 model EmployeeCategory {
   id        String     @id @default(uuid()) @db.Uuid
   name      String     @unique @db.VarChar(100)
+  /// HRMS P1: FIELD (comes through the pipeline) or OFFICE (HR creates directly).
+  kind      String     @default("FIELD") @db.VarChar(10)
   createdAt DateTime   @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt DateTime   @updatedAt @map("updated_at") @db.Timestamptz(6)
   employees Employee[]
@@ -1524,6 +1530,50 @@ model Employee {
   createdAt        DateTime               @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt        DateTime               @updatedAt @map("updated_at") @db.Timestamptz(6)
   deletedAt        DateTime?              @map("deleted_at") @db.Timestamptz(6)
+  // ── HRMS P1: BRD §3.1 (all nullable; the text department/designation stay filled) ──
+  personalEmail       String?   @map("personal_email") @db.VarChar(200)
+  permanentAddress    Json?     @map("permanent_address")
+  emergencyContacts   Json      @default("[]") @map("emergency_contacts")
+  legalEntityId       String?   @map("legal_entity_id") @db.Uuid
+  businessUnitId      String?   @map("business_unit_id") @db.Uuid
+  departmentId        String?   @map("department_id") @db.Uuid
+  designationId       String?   @map("designation_id") @db.Uuid
+  gradeId             String?   @map("grade_id") @db.Uuid
+  workArrangement     String?   @map("work_arrangement") @db.VarChar(20)
+  reportingManagerId  String?   @map("reporting_manager_id") @db.Uuid
+  functionalManagerId String?   @map("functional_manager_id") @db.Uuid
+  hrbpId              String?   @map("hrbp_id") @db.Uuid
+  probationMonths     Int?      @map("probation_months")
+  probationEndDate    DateTime? @map("probation_end_date") @db.Date
+  confirmationDate    DateTime? @map("confirmation_date") @db.Date
+  noticePeriodDays    Int?      @map("notice_period_days")
+  contractType        String?   @map("contract_type") @db.VarChar(30)
+  contractStart       DateTime? @map("contract_start") @db.Date
+  contractEnd         DateTime? @map("contract_end") @db.Date
+  contractDocumentId  String?   @map("contract_document_id") @db.Uuid
+  panNumber           String?   @map("pan_number") @db.VarChar(20)
+  /// AES-256-GCM, key HRMS_DATA_KEY. Never read directly: see employee-sensitive.ts.
+  aadhaarEnc          String?   @map("aadhaar_enc")
+  aadhaarLast4        String?   @map("aadhaar_last4") @db.VarChar(4)
+  aadhaarHash         String?   @map("aadhaar_hash") @db.VarChar(64)
+  uan                 String?   @db.VarChar(20)
+  esicNumber          String?   @map("esic_number") @db.VarChar(20)
+  ptApplicable        Boolean?  @map("pt_applicable")
+  customFields        Json      @default("{}") @map("custom_fields")
+  exitDate            DateTime? @map("exit_date") @db.Date
+  createdBy           String?   @map("created_by") @db.Uuid
+  legalEntity         LegalEntity?  @relation(fields: [legalEntityId], references: [id])
+  businessUnit        BusinessUnit? @relation(fields: [businessUnitId], references: [id])
+  departmentRef       Department?   @relation(fields: [departmentId], references: [id])
+  designationRef      Designation?  @relation(fields: [designationId], references: [id])
+  grade               Grade?        @relation(fields: [gradeId], references: [id])
+  reportingManagerUser  User?       @relation("EmployeeReportingManager", fields: [reportingManagerId], references: [id], onDelete: SetNull)
+  functionalManagerUser User?       @relation("EmployeeFunctionalManager", fields: [functionalManagerId], references: [id], onDelete: SetNull)
+  hrbpUser              User?       @relation("EmployeeHrbp", fields: [hrbpId], references: [id], onDelete: SetNull)
+  jobHistory          EmployeeJobHistory[]
+  familyMembers       EmployeeFamilyMember[]
+  bankHistory         EmployeeBankHistory[]
+  changeRequests      EmployeeChangeRequest[]
   attendance       EmployeeAttendance[]
   batchEnrollments BatchEnrollment[]
   documents        EmployeeDocument[]
@@ -1543,7 +1593,251 @@ model Employee {
   payslips         PayslipDocument[]
   taxProfile       EmployeeTaxProfile?
 
+  @@index([reportingManagerId], map: "idx_employees_reporting_manager")
+  @@index([departmentId], map: "idx_employees_department")
+  @@index([aadhaarHash], map: "idx_employees_aadhaar_hash")
+  @@index([panNumber], map: "idx_employees_pan")
   @@map("employees")
+}
+
+// ── HRMS P1: organisation (scratch/_hrms_p1_migration.js) ─────────────────
+model LegalEntity {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code          String    @unique @db.VarChar(30)
+  name          String    @db.VarChar(200)
+  pan           String?   @db.VarChar(20)
+  gstin         String?   @db.VarChar(20)
+  address       String?
+  state         String?   @db.VarChar(100)
+  isActive      Boolean   @default(true) @map("is_active")
+  effectiveFrom DateTime  @default(dbgenerated("CURRENT_DATE")) @map("effective_from") @db.Date
+  effectiveTo   DateTime? @map("effective_to") @db.Date
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  businessUnits BusinessUnit[]
+  departments   Department[]
+  employees     Employee[]
+
+  @@map("legal_entities")
+}
+
+model BusinessUnit {
+  id            String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  legalEntityId String      @map("legal_entity_id") @db.Uuid
+  code          String      @unique @db.VarChar(30)
+  name          String      @db.VarChar(200)
+  isActive      Boolean     @default(true) @map("is_active")
+  effectiveFrom DateTime    @default(dbgenerated("CURRENT_DATE")) @map("effective_from") @db.Date
+  effectiveTo   DateTime?   @map("effective_to") @db.Date
+  createdAt     DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime    @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  legalEntity   LegalEntity @relation(fields: [legalEntityId], references: [id])
+  departments   Department[]
+  employees     Employee[]
+
+  @@map("business_units")
+}
+
+model Grade {
+  id            String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code          String    @unique @db.VarChar(30)
+  name          String    @db.VarChar(120)
+  level         Int       @default(0)
+  isActive      Boolean   @default(true) @map("is_active")
+  effectiveFrom DateTime  @default(dbgenerated("CURRENT_DATE")) @map("effective_from") @db.Date
+  effectiveTo   DateTime? @map("effective_to") @db.Date
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  designations  Designation[]
+  employees     Employee[]
+
+  @@map("grades")
+}
+
+model Department {
+  id             String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  legalEntityId  String?       @map("legal_entity_id") @db.Uuid
+  businessUnitId String?       @map("business_unit_id") @db.Uuid
+  parentId       String?       @map("parent_id") @db.Uuid
+  code           String        @unique @db.VarChar(30)
+  name           String        @db.VarChar(150)
+  headUserId     String?       @map("head_user_id") @db.Uuid
+  isField        Boolean       @default(false) @map("is_field")
+  isActive       Boolean       @default(true) @map("is_active")
+  effectiveFrom  DateTime      @default(dbgenerated("CURRENT_DATE")) @map("effective_from") @db.Date
+  effectiveTo    DateTime?     @map("effective_to") @db.Date
+  createdAt      DateTime      @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime      @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  legalEntity    LegalEntity?  @relation(fields: [legalEntityId], references: [id])
+  businessUnit   BusinessUnit? @relation(fields: [businessUnitId], references: [id])
+  parent         Department?   @relation("DepartmentTree", fields: [parentId], references: [id])
+  children       Department[]  @relation("DepartmentTree")
+  head           User?         @relation("DepartmentHead", fields: [headUserId], references: [id], onDelete: SetNull)
+  designations   Designation[]
+  employees      Employee[]
+
+  @@map("departments")
+}
+
+model Designation {
+  id            String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  code          String      @unique @db.VarChar(30)
+  name          String      @db.VarChar(150)
+  departmentId  String?     @map("department_id") @db.Uuid
+  gradeId       String?     @map("grade_id") @db.Uuid
+  /// The field series this designation stands for (MAID, UNSKILLED_CARE…), one each.
+  staffSeries   String?     @map("staff_series") @db.VarChar(30)
+  isActive      Boolean     @default(true) @map("is_active")
+  effectiveFrom DateTime    @default(dbgenerated("CURRENT_DATE")) @map("effective_from") @db.Date
+  effectiveTo   DateTime?   @map("effective_to") @db.Date
+  createdAt     DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime    @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  department    Department? @relation(fields: [departmentId], references: [id])
+  grade         Grade?      @relation(fields: [gradeId], references: [id])
+  employees     Employee[]
+
+  @@map("designations")
+}
+
+/// Structural org changes (department, BU, grade, entity) wait for an Admin (HRMS-001).
+model OrgChangeRequest {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  entityType   String    @map("entity_type") @db.VarChar(30)
+  action       String    @db.VarChar(10)
+  targetId     String?   @map("target_id") @db.Uuid
+  payload      Json      @default("{}")
+  status       String    @default("PENDING") @db.VarChar(12)
+  reason       String?
+  requestedBy  String?   @map("requested_by") @db.Uuid
+  decidedBy    String?   @map("decided_by") @db.Uuid
+  decidedAt    DateTime? @map("decided_at") @db.Timestamptz(6)
+  decisionNote String?   @map("decision_note")
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@index([status, createdAt(sort: Desc)], map: "idx_org_change_requests_status")
+  @@map("org_change_requests")
+}
+
+model EmployeeJobHistory {
+  id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  employeeId    String   @map("employee_id") @db.Uuid
+  field         String   @db.VarChar(40)
+  oldValue      String?  @map("old_value")
+  newValue      String?  @map("new_value")
+  oldRefId      String?  @map("old_ref_id") @db.Uuid
+  newRefId      String?  @map("new_ref_id") @db.Uuid
+  effectiveFrom DateTime @map("effective_from") @db.Date
+  reason        String?
+  source        String   @default("WEB") @db.VarChar(20)
+  changedBy     String?  @map("changed_by") @db.Uuid
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  employee      Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId, effectiveFrom(sort: Desc), createdAt(sort: Desc)], map: "idx_employee_job_history")
+  @@map("employee_job_history")
+}
+
+model EmployeeFamilyMember {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  employeeId        String    @map("employee_id") @db.Uuid
+  name              String    @db.VarChar(200)
+  relation          String    @db.VarChar(20)
+  dateOfBirth       DateTime? @map("date_of_birth") @db.Date
+  gender            String?   @db.VarChar(20)
+  mobile            String?   @db.VarChar(20)
+  isDependent       Boolean   @default(false) @map("is_dependent")
+  isNominee         Boolean   @default(false) @map("is_nominee")
+  nomineeSharePct   Decimal?  @map("nominee_share_pct") @db.Decimal(5, 2)
+  insuranceEligible Boolean   @default(false) @map("insurance_eligible")
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  employee          Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId], map: "idx_employee_family_members")
+  @@map("employee_family_members")
+}
+
+model EmployeeBankHistory {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  employeeId        String    @map("employee_id") @db.Uuid
+  accountHolderName String    @map("account_holder_name") @db.VarChar(200)
+  accountNumber     String    @map("account_number") @db.VarChar(40)
+  ifsc              String    @db.VarChar(20)
+  bankName          String?   @map("bank_name") @db.VarChar(160)
+  isCurrent         Boolean   @default(true) @map("is_current")
+  effectiveFrom     DateTime  @default(dbgenerated("CURRENT_DATE")) @map("effective_from") @db.Date
+  proofDocumentId   String?   @map("proof_document_id") @db.Uuid
+  reason            String?
+  verifiedBy        String?   @map("verified_by") @db.Uuid
+  verifiedAt        DateTime? @map("verified_at") @db.Timestamptz(6)
+  changedBy         String?   @map("changed_by") @db.Uuid
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  employee          Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId, createdAt(sort: Desc)], map: "idx_employee_bank_history")
+  @@map("employee_bank_history")
+}
+
+/// Maker-checker (HRMS-009): a create or change waits for a second HR user.
+model EmployeeChangeRequest {
+  id               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  employeeId       String?   @map("employee_id") @db.Uuid
+  action           String    @db.VarChar(10)
+  payload          Json      @default("{}")
+  before           Json?
+  status           String    @default("PENDING") @db.VarChar(12)
+  reason           String?
+  requestedBy      String?   @map("requested_by") @db.Uuid
+  decidedBy        String?   @map("decided_by") @db.Uuid
+  decidedAt        DateTime? @map("decided_at") @db.Timestamptz(6)
+  decisionNote     String?   @map("decision_note")
+  resultEmployeeId String?   @map("result_employee_id") @db.Uuid
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+  employee         Employee? @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt(sort: Desc)], map: "idx_employee_change_requests")
+  @@map("employee_change_requests")
+}
+
+model EmployeeCustomFieldDef {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  key       String   @unique @db.VarChar(50)
+  label     String   @db.VarChar(120)
+  /// text | number | date | select
+  type      String   @db.VarChar(10)
+  options   Json     @default("[]")
+  required  Boolean  @default(false)
+  /// ALL | FIELD | OFFICE
+  appliesTo String   @default("ALL") @map("applies_to") @db.VarChar(10)
+  sortOrder Int      @default(0) @map("sort_order")
+  isActive  Boolean  @default(true) @map("is_active")
+  createdBy String?  @map("created_by") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("employee_custom_field_defs")
+}
+
+model EmployeeIdSequence {
+  prefix    String   @id @db.VarChar(20)
+  nextValue Int      @default(1) @map("next_value")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  @@map("employee_id_sequences")
+}
+
+model EmployeeExportLog {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  exportedBy String?  @map("exported_by") @db.Uuid
+  role       String?  @db.VarChar(20)
+  filters    Json     @default("{}")
+  rowCount   Int      @default(0) @map("row_count")
+  masked     Boolean  @default(true)
+  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  @@map("employee_export_logs")
 }
 
 model EmployeeDocument {
@@ -2218,6 +2512,8 @@ enum UserRole {
   ASSESSOR
   SUPPORT
   HR
+  /// HRMS P1: office staff with no other system role (ESS only). Added by scratch/_hrms_p1_migration.js (needs the type's owner).
+  EMPLOYEE
 
   @@map("user_role")
 }

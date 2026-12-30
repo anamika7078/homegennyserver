@@ -10,6 +10,7 @@ import {
   UpdatePayrollSettingDto,
 } from './dto/enterprise-payroll.dto';
 import { Prisma, PayrollApprovalStatus, BankTransferStatus, LoanStatus, CalculationType, SalaryComponentType } from '@prisma/client';
+import { ACTIVE_EMPLOYEE_STATUSES } from '../../common/hr/employee-status';
 
 @Injectable()
 export class EnterprisePayrollService {
@@ -62,7 +63,8 @@ export class EnterprisePayrollService {
     // Step 2: Fetch all active Employees for branch
     const whereEmp: Prisma.EmployeeWhereInput = {
       deletedAt: null,
-      status: { equals: 'Active', mode: 'insensitive' },
+      // HRMS P1: Probation, Confirmed, Notice Period and On Leave are working too.
+      status: { in: ACTIVE_EMPLOYEE_STATUSES },
     };
     if (branchId) {
       whereEmp.branchId = branchId;

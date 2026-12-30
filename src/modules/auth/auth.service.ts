@@ -43,7 +43,8 @@ import { hashRefreshToken, refreshTokenMatches } from '../../common/utils/refres
 const MOCK_OTP_FALLBACK = '123456';
 
 /** The app roles that sign in with a mobile OTP. Office roles keep password (+ TOTP) login. */
-export const OTP_LOGIN_ROLES = new Set(['CLIENT', 'STAFF']);
+// EMPLOYEE (HRMS P1): office staff use the same app ("My HR"), signing in by OTP.
+export const OTP_LOGIN_ROLES = new Set(['CLIENT', 'STAFF', 'EMPLOYEE']);
 /** Message for an office login tried from the mobile app (QA R12): office work is on the website. */
 export const OFFICE_USE_WEBSITE = 'This is an office account. Please sign in on the HomeGenny website (homegenny.com).';
 

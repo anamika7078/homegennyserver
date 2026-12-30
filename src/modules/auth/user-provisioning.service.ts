@@ -14,7 +14,7 @@ interface CreateUserRowParams {
   phone: string;
   fullName: string;
   email?: string | null;
-  role: 'CLIENT' | 'STAFF' | 'RM';
+  role: 'CLIENT' | 'STAFF' | 'RM' | 'EMPLOYEE';
   branchId?: string | null;
   password?: string | null;
   /**
@@ -171,6 +171,37 @@ export class UserProvisioningService {
    * `staff_applicants` row (Admin's quick-add path — no payroll-grade
    * `employees` record, since that form doesn't collect the full HR data).
    */
+  /**
+   * HRMS P1: the login for an office employee. A person who already has an
+   * account on this number (an RM, an accountant who is also an employee) is
+   * linked to it and keeps their role; ESS access comes from having an
+   * employee row. Otherwise a new EMPLOYEE account is made that signs in to
+   * the app by OTP (no password is set).
+   */
+  async linkEmployeeAccount(params: { employeeId: string; mobile: string; fullName: string; email?: string | null; branchId?: string | null }) {
+    const existing = await this.prisma.user.findFirst({ where: { phone: params.mobile }, select: { id: true, role: true } });
+    if (existing) {
+      if (existing.role === 'CLIENT') {
+        throw new ConflictException('This mobile number belongs to a client account and cannot be used for an employee.');
+      }
+      const other = await this.prisma.employee.findFirst({ where: { userId: existing.id, NOT: { id: params.employeeId } }, select: { employeeId: true } });
+      if (other) throw new ConflictException(`This mobile number already belongs to employee ${other.employeeId}.`);
+      await this.prisma.employee.update({ where: { id: params.employeeId }, data: { userId: existing.id } });
+      return { id: existing.id, role: existing.role, linked_existing: true };
+    }
+    const user = await this.createUserRow({
+      phone: params.mobile, fullName: params.fullName, email: params.email ?? null,
+      role: 'EMPLOYEE', branchId: params.branchId, otpOnly: true,
+    });
+    try {
+      await this.prisma.employee.update({ where: { id: params.employeeId }, data: { userId: user.id } });
+    } catch (err) {
+      await this.prisma.user.delete({ where: { id: user.id } }).catch(() => undefined);
+      throw err;
+    }
+    return { id: user.id, role: user.role, linked_existing: false };
+  }
+
   async linkLightweightStaffAccount(params: {
     staffApplicantId: string;
     phone: string;

@@ -11,6 +11,8 @@ export enum UserRole {
   ASSESSOR = 'ASSESSOR',
   SUPPORT = 'SUPPORT',
   HR = 'HR',
+  /** HRMS P1: office staff with no other system role (ESS only, app OTP login). */
+  EMPLOYEE = 'EMPLOYEE',
 }
 
 /** Super Admin maps to ADMIN in JWT / DB */
