@@ -50,6 +50,14 @@ async function req(method, path, { token, body } = {}) {
 }
 
 async function login(phone) {
+  // Clients and staff sign in by OTP since 2026-10-21 (fixed 123456 until the
+  // SMS provider): ask the server which way this number signs in.
+  const sent = await req('POST', '/auth/otp/send', { body: { phone } });
+  if ((sent.status === 200 || sent.status === 201) && sent.body?.is_registered && !sent.body?.use_password_login) {
+    const v = await req('POST', '/auth/otp/verify', { body: { phone, otp: process.env.TEST_OTP || '123456' } });
+    const t = v.body?.access_token || v.body?.accessToken;
+    if (t) return t;
+  }
   for (const password of PASSWORDS) {
     const r = await req('POST', '/auth/login', { body: { phone, password } });
     if (r.status === 200 || r.status === 201) {
@@ -76,7 +84,14 @@ async function main() {
     const clientRow = await db.query(
       `SELECT fc.id, fc.customer_name, u.phone
          FROM finance_customers fc JOIN users u ON u.id = fc.user_id
-        WHERE u.role::text = 'CLIENT' AND u.is_active LIMIT 1`,
+        WHERE u.role::text = 'CLIENT' AND u.is_active
+          -- A self-registered client with an unfinished profile may not raise
+          -- requests yet (2026-10-21), so take one whose profile is complete.
+          AND (COALESCE((fc.metadata->>'self_registered')::boolean, false) = false
+               OR (COALESCE((fc.metadata->>'name_pending')::boolean, false) = false
+                   AND NULLIF(TRIM(fc.customer_name), '') IS NOT NULL AND NULLIF(TRIM(fc.address), '') IS NOT NULL
+                   AND NULLIF(TRIM(fc.city), '') IS NOT NULL AND NULLIF(TRIM(fc.pincode), '') IS NOT NULL))
+        ORDER BY fc.created_at LIMIT 1`,
     );
     if (!staffRow.rows.length || !clientRow.rows.length) {
       console.log('no staff or client login in this database — nothing to test against');

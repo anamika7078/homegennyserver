@@ -13,6 +13,7 @@
  *   node scratch/_live_test_f1_unit_code.js
  */
 const { Client } = require('pg');
+const { withPeriodApprovalOff } = require('./_fixtures');
 require('dotenv').config();
 
 const BASE = process.env.TEST_BASE || 'http://localhost:3001/api/v1';
@@ -81,6 +82,8 @@ async function main() {
   const isLocal = /localhost|127\.0\.0\.1/.test(new URL(url).hostname);
   const db = new Client({ connectionString: url, ssl: isLocal ? false : { rejectUnauthorized: false } });
   await db.connect();
+  // Not what this suite tests: the client-approval gate has its own suite (see _fixtures).
+  const restoreGate = await withPeriodApprovalOff(db);
 
   const made = {
     customerId: null, staffIds: [], placementIds: [], attendanceIds: [], invoiceId: null,
@@ -372,6 +375,7 @@ async function main() {
     check('the one-day invoice reconciles', oneDayDetail.body?.reconciles !== false,
       { total: oneDayDetail.body?.total_amount, lines: oneDayDetail.body?.line_items_total });
   } finally {
+    await restoreGate().catch((e) => console.log('  restore gate:', e.message));
     // ── cleanup ───────────────────────────────────────────────────────────
     try {
       // By number, not by the id this run happened to capture — a run that

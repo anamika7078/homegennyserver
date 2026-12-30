@@ -14,6 +14,7 @@
  *   node scratch/_live_test_b5_salary_slip.js
  */
 const { Client } = require('pg');
+const { withPeriodApprovalOff } = require('./_fixtures');
 require('dotenv').config();
 
 const BASE = process.env.TEST_BASE || 'http://localhost:3001/api/v1';
@@ -82,6 +83,8 @@ async function main() {
   const isLocal = /localhost|127\.0\.0\.1/.test(new URL(url).hostname);
   const db = new Client({ connectionString: url, ssl: isLocal ? false : { rejectUnauthorized: false } });
   await db.connect();
+  // Not what this suite tests: the client-approval gate has its own suite (see _fixtures).
+  const restoreGate = await withPeriodApprovalOff(db);
 
   const made = { staffId: null, employeeId: null, customerIds: [], placementIds: [] };
 
@@ -244,6 +247,7 @@ async function main() {
     );
     check('the slip PDF still downloads', pdf.status === 200, pdf.status);
   } finally {
+    await restoreGate().catch((e) => console.log('  restore gate:', e.message));
     try {
       if (made.staffId) {
         await db.query(

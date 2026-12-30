@@ -318,4 +318,35 @@ async function withSupplierRegistered(db, { state = 'Delhi', gstin, sacCode = '9
   };
 }
 
-module.exports = { createCustomer, ensureBillableCustomer, ensurePlacementFor, withSupplierRegistered, assertSafeTarget };
+/**
+ * Switch the client attendance-approval invoice gate OFF for the length of a
+ * suite, then put it back.
+ *
+ * Since 2026-12-22 a consolidated invoice is raised only after the client has
+ * approved the week or month (billing.period_approval_required, ON). Suites
+ * written before that check other things (credit notes, PF/ESIC, unit codes,
+ * salary slips) and do not create approvals, so the gate refused every invoice
+ * and the rest of the suite failed after it. The gate itself is tested by
+ * _live_test_approval_terms.js, which runs with it ON. Call the returned
+ * function in `finally`.
+ */
+async function withPeriodApprovalOff(db) {
+  assertSafeTarget(db.connectionParameters?.connectionString || process.env.DATABASE_URL || '');
+  const key = 'billing.period_approval_required';
+  const before = (await db.query(`SELECT value FROM system_settings WHERE key = $1`, [key])).rows[0];
+  await db.query(
+    `INSERT INTO system_settings (id, key, value, description, updated_at)
+     VALUES (gen_random_uuid(), $1, 'false'::jsonb, 'Client approval of week/month before invoicing', NOW())
+     ON CONFLICT (key) DO UPDATE SET value = 'false'::jsonb, updated_at = NOW()`,
+    [key],
+  );
+  let done = false;
+  return async function restore() {
+    if (done) return;
+    done = true;
+    if (before) await db.query(`UPDATE system_settings SET value = $2::jsonb, updated_at = NOW() WHERE key = $1`, [key, JSON.stringify(before.value)]);
+    else await db.query(`DELETE FROM system_settings WHERE key = $1`, [key]);
+  };
+}
+
+module.exports = { createCustomer, ensureBillableCustomer, ensurePlacementFor, withSupplierRegistered, withPeriodApprovalOff, assertSafeTarget };

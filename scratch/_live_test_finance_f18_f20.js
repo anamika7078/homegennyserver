@@ -105,6 +105,14 @@ const money = (v) => Math.round(Number(v) * 100) / 100;
       made.invoiceIds.push(r.rows[0].id);
       return r.rows[0];
     };
+    // December 2026 also holds real (QA) invoices on a shared database, so
+    // measure the month before this run's invoices and compare after.
+    const decOf = async () => {
+      const r = await req('GET', '/finance/analytics/revenue', { token: finance });
+      const row = (r.body ?? []).find((m) => m.period_month === 12 && m.period_year === 2026);
+      return money(row?.management_fee_income ?? 0);
+    };
+    const feeBefore = await decOf();
     const invFull = await mkInvoice('A');
     const invPartial = await mkInvoice('B');
 
@@ -204,11 +212,11 @@ const money = (v) => Math.round(Number(v) * 100) / 100;
 
     // ── F-18 · revenue nets the reversal off ────────────────────────────────
     console.log('\nF-18  Revenue no longer counts what was credited back');
-    const revenue = await req('GET', '/finance/analytics/revenue', { token: finance });
-    const dec = (revenue.body ?? []).find((m) => m.period_month === 12 && m.period_year === 2026);
-    // Both test invoices are fully credited, so neither should contribute.
+    // Both test invoices are fully credited, so neither should contribute:
+    // December's fee income is what it was before they were made.
+    const feeAfter = await decOf();
     check('a fully-credited invoice contributes no fee income',
-      !dec || money(dec.management_fee_income) === 0, dec);
+      feeAfter === feeBefore, { before: feeBefore, after: feeAfter });
 
     // ── F-20 · one PF rule ──────────────────────────────────────────────────
     console.log('\nF-20  One PF base rule across every path');

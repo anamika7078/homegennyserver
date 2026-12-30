@@ -148,7 +148,15 @@ function todayUtc() {
   }
 
   // A CONFIRMED placement is what the mobile check-in requires.
-  const client = await db.query('SELECT id FROM finance_customers LIMIT 1');
+  // A client with a home pin: since QA WP2.1 (2026-12-22) a check-in away
+  // from the house, or at a house with no pin, waits for the RM and is not a
+  // billable day yet. This test is about a normal check-in, so check in at the pin.
+  const client = await db.query(
+    `SELECT id, lat, lng FROM finance_customers ORDER BY (lat IS NOT NULL AND lng IS NOT NULL) DESC, created_at LIMIT 1`,
+  );
+  const home = client.rows[0]?.lat != null && client.rows[0]?.lng != null
+    ? { latitude: Number(client.rows[0].lat), longitude: Number(client.rows[0].lng) }
+    : { latitude: 28.6139, longitude: 77.209 };
   let placementId = null;
   if (client.rows.length) {
     const p = await db.query(
@@ -191,7 +199,7 @@ function todayUtc() {
           token: staffToken,
           // Named explicitly: the candidate picked may already work at another
           // house, and then the app has to say which one this check-in is for.
-          body: { latitude: 28.6139, longitude: 77.209, placement_id: placementId },
+          body: { ...home, placement_id: placementId },
         });
         check('POST /staff/attendance/check-in succeeds', [200, 201].includes(ci.status), ci.rawBody);
         usedRealEndpoint = [200, 201].includes(ci.status);

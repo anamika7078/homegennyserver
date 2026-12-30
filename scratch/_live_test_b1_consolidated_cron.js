@@ -13,6 +13,7 @@
  */
 require('dotenv').config();
 const { Client } = require('pg');
+const { withPeriodApprovalOff } = require('./_fixtures');
 
 let passed = 0;
 let failed = 0;
@@ -34,6 +35,8 @@ const TAG = 'B1TEST';
 async function main() {
   const db = new Client({ connectionString: process.env.DATABASE_URL });
   await db.connect();
+  // Not what this suite tests: the client-approval gate has its own suite (see _fixtures).
+  const restoreGate = await withPeriodApprovalOff(db);
 
   const made = { customerId: null, staffIds: [], placementIds: [], branchId: null };
 
@@ -247,6 +250,7 @@ async function main() {
     check('re-running the cron does not pay anyone twice', afterPay.rows[0].n === 2,
       `payroll_records now ${afterPay.rows[0].n}`);
   } finally {
+    await restoreGate().catch((e) => console.log('  restore gate:', e.message));
     await purge(db);
     await db.end();
   }

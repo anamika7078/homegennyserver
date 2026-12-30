@@ -108,7 +108,8 @@ async function main() {
     }
 
     // ── one person, two houses, both paid by the hour ─────────────────────
-    const exitBody = { exit_date: new Date().toISOString().slice(0, 10), exit_scenario_code: 'MUTUAL' };
+    // notes is required since the exit carries a reason to the settlement.
+    const exitBody = { exit_date: new Date().toISOString().slice(0, 10), exit_scenario_code: 'MUTUAL', notes: 'F2 test: hourly work ended' };
     const hourly = await req('POST', '/placements', {
       token,
       body: {
@@ -179,7 +180,8 @@ async function main() {
 
     // ── once the hourly work ends, a permanent placement can start ─────────
     for (const id of [hourly.body?.id, hourly2.body?.id].filter(Boolean)) {
-      await req('POST', `/placements/${id}/exit`, { token, body: exitBody });
+      const ex = await req('POST', `/placements/${id}/exit`, { token, body: exitBody });
+      check('the hourly placement exits', ex.status === 200 || ex.status === 201, { status: ex.status, body: ex.body });
     }
     const perm = await req('POST', '/placements', {
       token,

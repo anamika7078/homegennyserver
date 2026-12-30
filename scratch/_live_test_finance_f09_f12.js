@@ -15,7 +15,7 @@
  *   node scratch/_live_test_finance_f09_f12.js
  */
 const { Client } = require('pg');
-const { ensureBillableCustomer } = require('./_fixtures');
+const { ensureBillableCustomer, withPeriodApprovalOff } = require('./_fixtures');
 require('dotenv').config();
 
 const BASE = process.env.TEST_BASE || 'http://localhost:3001/api/v1';
@@ -78,6 +78,8 @@ const money = (v) => Math.round(Number(v) * 100) / 100;
 (async () => {
   const db = new Client({ connectionString: process.env.DATABASE_URL });
   await db.connect();
+  // Not what this suite tests: the client-approval gate has its own suite (see _fixtures).
+  const restoreGate = await withPeriodApprovalOff(db);
   const made = { attendanceIds: [], invoiceId: null, payrollId: null, staffId: null, bankAccount: false, fixture: null };
 
   try {
@@ -252,6 +254,7 @@ const money = (v) => Math.round(Number(v) * 100) / 100;
     fail++;
     console.log(`\n  ERROR  ${err.message}`);
   } finally {
+    await restoreGate().catch((e) => console.log('  restore gate:', e.message));
     console.log('\ncleaning up…');
     try {
       if (made.bankAccount && made.staffId) {
