@@ -17,6 +17,15 @@ import { UserProvisioningService } from '../auth/user-provisioning.service';
 import { mapSeriesFromShort } from '../../common/mappers/staff.mapper';
 import { ACTIVE_SERIES, assertSeriesActive, isStage25Enabled } from '../../common/config/active-series';
 
+/** User columns that are safe to return to the admin UI (no hashes, no metadata). */
+const SAFE_USER_SELECT = {
+  id: true, branchId: true, role: true, fullName: true, phone: true, email: true,
+  isActive: true, lastLoginAt: true, createdAt: true, updatedAt: true,
+} as const;
+
+/** Fields the admin Users screen may change. password is hashed below. */
+const USER_EDITABLE_FIELDS = ['fullName', 'phone', 'email', 'role', 'branchId', 'isActive', 'password'] as const;
+
 const PIPELINE_STAGES = [
   'S1_INTAKE',
   'S2_VERIFY',
@@ -78,11 +87,20 @@ export class AdminService {
   // Users
   // ─────────────────────────────────────────────────────────────────────────────
 
+  /**
+   * Safe columns only (HRMS P0): password/refresh hashes and users.metadata
+   * (which holds the TOTP secret) never leave the server. two_factor_enabled is
+   * read from metadata so the Users screen can offer "Reset 2FA".
+   */
   async getUsers() {
-    return this.prisma.user.findMany({
-      include: { branch: true },
+    const rows = await this.prisma.user.findMany({
+      select: { ...SAFE_USER_SELECT, metadata: true, branch: true },
       orderBy: { createdAt: 'desc' },
     });
+    return rows.map(({ metadata, ...u }) => ({
+      ...u,
+      two_factor_enabled: (metadata as Record<string, unknown> | null)?.totp_enabled === true,
+    }));
   }
 
   /**
@@ -241,8 +259,14 @@ export class AdminService {
     const existing = await this.prisma.user.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException('User not found');
 
-    const updateData: any = { ...data };
-    delete updateData.id;
+    // Whitelist (HRMS P0): the body used to be spread straight into the update,
+    // so a caller could overwrite passwordHash, metadata (TOTP secret) and more.
+    const updateData: any = {};
+    for (const k of USER_EDITABLE_FIELDS) {
+      if (data?.[k] !== undefined) updateData[k] = data[k];
+    }
+    if (updateData.branchId === '') updateData.branchId = null;
+    if (updateData.email === '') updateData.email = null;
 
     if (updateData.password && String(updateData.password).trim() !== '') {
       assertStrongPassword(String(updateData.password));
@@ -270,7 +294,7 @@ export class AdminService {
       };
     }
 
-    return this.prisma.user.update({ where: { id }, data: updateData });
+    return this.prisma.user.update({ where: { id }, data: updateData, select: SAFE_USER_SELECT });
   }
 
   async deactivateUser(id: string) {

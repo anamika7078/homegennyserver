@@ -29,6 +29,7 @@ import {
 import * as crypto from 'crypto';
 import { isStage25Enabled } from '../../common/config/active-series';
 import { alertStaff } from '../../common/notify/office-alert';
+import { assertDayOpenForOfficeMark } from '../../common/attendance/office-mark-guard';
 
 // Spec (HomeGenny_StageDescriptions, S1 Series Differences): "branch-configurable
 // but typically" these amounts. Keyed on the raw StaffSeries enum, not the
@@ -1342,6 +1343,10 @@ export class RmService {
     if (Number.isNaN(attendanceDate.getTime())) {
       throw new BadRequestException('Invalid date');
     }
+
+    // HRMS P0: never over a client's dispute, never under an approved invoice
+    // (clearing a day included).
+    await assertDayOpenForOfficeMark(this.prisma, { staffId: body.staff_id, placementId: placement.id, attendanceDate, who: 'RM' });
 
     if (!body.status) {
       await this.prisma.staffDailyAttendance.deleteMany({

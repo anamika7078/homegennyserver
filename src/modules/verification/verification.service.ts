@@ -162,6 +162,26 @@ export class VerificationService {
    * is persisted yet — a VerificationTrack row is only written once step 2
    * actually confirms the OTP (see verifyAadhaarOtp).
    */
+  /**
+   * HRMS P0: screens see Aadhaar masked (XXXX-XXXX-1234), and the masking
+   * interceptor drops a masked value from request bodies. So eKYC accepts
+   * staff_id alone and uses the number on file; a freshly typed 12-digit
+   * number still wins.
+   */
+  async resolveAadhaarNumber(typed: string | undefined, staffId: string | undefined): Promise<string> {
+    const digits = String(typed ?? '').replace(/\D/g, '');
+    if (digits.length === 12) return digits;
+    if (staffId) {
+      const staff = await this.prisma.staffApplicant
+        .findUnique({ where: { id: staffId }, select: { aadhaarNumber: true } })
+        .catch(() => null);
+      const stored = String(staff?.aadhaarNumber ?? '').replace(/\D/g, '');
+      if (stored.length === 12) return stored;
+      throw new BadRequestException('No 12-digit Aadhaar number on file for this staff member. Type the number to verify it.');
+    }
+    throw new BadRequestException('Enter the 12-digit Aadhaar number, or send staff_id to use the one on file.');
+  }
+
   async generateAadhaarOtp(aadhaarNumber: string): Promise<AadhaarOtpResult> {
     const apiUrl = this.config.get<string>('app.sandboxKyc.apiUrl') ?? '';
     const apiVersion = this.config.get<string>('app.sandboxKyc.apiVersion') ?? '1.0';

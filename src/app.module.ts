@@ -44,6 +44,7 @@ import { ReportsModule } from './modules/reports/reports.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { RbacModule } from './modules/rbac/rbac.module';
 import { AuditModule } from './modules/audit/audit.module';
+import { SecurityModule } from './modules/security/security.module';
 import { ScenarioModule } from './modules/scenario/scenario.module';
 import { EnterpriseCronModule } from './modules/cron/cron.module';
 import { SeriesModule } from './modules/series/series.module';
@@ -144,6 +145,7 @@ function parseRedisUrl(url: string): { host: string; port: number; password?: st
     PrismaModule,
     RbacModule,
     AuditModule,
+    SecurityModule,
     ScenarioModule,
     // HR modules
     AttendanceModule,

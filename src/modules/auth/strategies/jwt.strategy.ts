@@ -14,6 +14,7 @@ interface JwtPayload {
   branchId: string | null;
   sid?:     string | null;
   loginAt?: number; // Unix epoch (seconds) when the original login occurred
+  sessMax?: number; // short-session roles: max seconds from loginAt (HRMS P0)
   iat:      number;
   exp:      number;
 }
@@ -39,13 +40,16 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   }
 
   async validate(payload: JwtPayload): Promise<Record<string, unknown>> {
-    // ── Hard 8-hour session wall for Admin accounts (cheap, payload-only check
-    // first, before hitting the DB) ──────────────────────────────────────────
-    if (payload.role === 'ADMIN' && payload.loginAt !== undefined) {
+    // ── Hard session wall for short-session roles (cheap, payload-only check
+    // first, before hitting the DB). sessMax comes from the security policy at
+    // login; tokens issued before HRMS P0 carry none, so ADMIN keeps the old
+    // 8-hour fallback. ──────────────────────────────────────────────────────
+    const wall = payload.sessMax ?? (payload.role === 'ADMIN' ? ADMIN_SESSION_MAX_SECONDS : undefined);
+    if (wall && payload.loginAt !== undefined) {
       const elapsed = Math.floor(Date.now() / 1000) - payload.loginAt;
-      if (elapsed > ADMIN_SESSION_MAX_SECONDS) {
+      if (elapsed > wall) {
         throw new UnauthorizedException(
-          'Admin session has expired (8-hour limit). Please log in again.',
+          `Session has expired (${Math.round(wall / 3600)}-hour limit). Please log in again.`,
         );
       }
     }

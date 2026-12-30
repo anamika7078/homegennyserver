@@ -7,6 +7,7 @@ import { RegisterCustomerDto } from './dto/register-customer.dto';
 import { RegisterStaffDto } from './dto/register-staff.dto';
 import { Public } from './decorators/public.decorator';
 import { AnyAuthenticatedRole } from './decorators/roles.decorator';
+import { SkipSensitiveMask } from '../security/sensitive-data.interceptor';
 import { LegalService } from '../legal/legal.service';
 
 /** 5 attempts/min per IP on public, unauthenticated auth endpoints (register/login) */
@@ -80,6 +81,9 @@ const TAG_SHARED = ['Auth', 'Mobile App Auth APIs'];
 const TAG_WEB_ONLY = ['Auth'];
 const TAG_MOBILE_ONLY = ['Mobile App Auth APIs'];
 
+// Login/2FA responses carry the TOTP setup secret and the user's own record:
+// never masked (HRMS P0 sensitive-data interceptor).
+@SkipSensitiveMask()
 @Controller({ path: 'auth', version: '1' })
 export class AuthController {
   constructor(
@@ -385,7 +389,7 @@ export class AuthController {
     @Req() req: { ip?: string; headers?: Record<string, string | string[] | undefined> },
   ) {
     try {
-      return this.authService.resetAdmin2faSetup(body.phone, body.password);
+      return await this.authService.resetAdmin2faSetup(body.phone, body.password);
     } catch (e) {
       await this.authService.recordFailedLogin(body.phone, {
         ...this.clientMeta(req),

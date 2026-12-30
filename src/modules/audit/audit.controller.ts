@@ -28,12 +28,20 @@ export class AuditController {
     @Query('limit') limit?: string,
     @Query('action') action?: AuditAction,
     @Query('actorId') actorId?: string,
+    // HRMS P0: rows can name a free event instead of an AuditAction, and the
+    // history of one record is read by entity.
+    @Query('event') event?: string,
+    @Query('entityType') entityType?: string,
+    @Query('entityId') entityId?: string,
   ) {
     return this.audit.findMany({
       page: page ? parseInt(page, 10) : 1,
       limit: limit ? parseInt(limit, 10) : 50,
       action,
       actorId,
+      event: event?.trim() || undefined,
+      entityType: entityType?.trim() || undefined,
+      entityId: entityId?.trim() || undefined,
     });
   }
 }

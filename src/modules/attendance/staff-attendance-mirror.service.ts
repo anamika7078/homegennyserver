@@ -1,6 +1,7 @@
 import { Injectable, Logger, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { StaffAttendanceStatus } from '@prisma/client';
+import { assertDayOpenForOfficeMark } from '../../common/attendance/office-mark-guard';
 
 /**
  * HR marking attendance on a staff member's behalf.
@@ -182,6 +183,9 @@ export class StaffAttendanceMirrorService {
       return null;
     }
     const branchId = placement.branchId ?? employee.branchId;
+
+    // HRMS P0: never over a client's dispute, never under an approved invoice.
+    await assertDayOpenForOfficeMark(this.prisma, { staffId, placementId: placement.id, attendanceDate, who: 'HR' });
 
     const note = [
       params.notes?.trim() || null,

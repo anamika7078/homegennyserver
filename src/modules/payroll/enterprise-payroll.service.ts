@@ -93,6 +93,20 @@ export class EnterprisePayrollService {
     const endOfMonth = new Date(year, month, 0, 23, 59, 59);
 
     for (const emp of employees) {
+      // HRMS P0 (HRMS_PLAN.md §6.3): field staff linked to a pipeline record are
+      // paid through their placement (invoice-driven payroll_records), and their
+      // check-ins are projected into `attendance`. Without this skip the batch
+      // paid them a second salary. Until P6 unifies payroll they stay out.
+      if (emp.staffApplicantId) {
+        skipped.push({
+          employeeId: emp.id,
+          employeeCode: emp.employeeId,
+          fullName: emp.fullName,
+          reason: 'Field staff: paid through their placement payroll, not this batch',
+        });
+        continue;
+      }
+
       // Attendance used to be `workingDays = 30, presentDays = 30` hardcoded,
       // so prorationRatio was always exactly 1 and an employee present four
       // days in the month was paid in full — while the UI advertised
@@ -347,7 +361,7 @@ export class EnterprisePayrollService {
     if (skipped.length) {
       this.logger.warn(
         `[ENTERPRISE_PAYROLL] ${batch.batchNumber}: ${skipped.length} employee(s) excluded for ` +
-        `missing attendance — ${skipped.map((s) => s.employeeCode).join(', ')}`,
+        `missing attendance or field payroll — ${skipped.map((s) => `${s.employeeCode} (${s.reason})`).join(', ')}`,
       );
     }
 

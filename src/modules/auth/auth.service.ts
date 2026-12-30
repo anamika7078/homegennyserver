@@ -30,6 +30,7 @@ import {
   otpExpiresAt,
   isOtpExpired,
 } from './auth-otp.util';
+import { SecurityPolicyService } from '../security/security-policy.service';
 import { PORTAL_ADMIN_PHONE } from '../../database/seeds/portal-users.constants';
 import { assertStrongPassword, hashPassword, verifyPassword } from '../../common/utils/password.util';
 import { hashRefreshToken, refreshTokenMatches } from '../../common/utils/refresh-token.util';
@@ -56,8 +57,6 @@ export function normalizePhone(raw: string): string {
   return digits.length === 12 && digits.startsWith('91') ? digits.slice(2) : digits;
 }
 
-/** Maximum admin session lifetime: 8 hours (in seconds) */
-const ADMIN_SESSION_MAX_SECONDS = 8 * 60 * 60;
 
 /** Default refresh-token lifetime, matching JWT_REFRESH_EXPIRES_IN's 7d default. */
 const SEVEN_DAYS_SECONDS = 7 * 24 * 60 * 60;
@@ -133,6 +132,7 @@ export class AuthService {
     private readonly staffService: StaffService,
     private readonly fsm: PipelineFsmService,
     private readonly userProvisioning: UserProvisioningService,
+    private readonly securityPolicy: SecurityPolicyService,
   ) {}
 
   // ────────────────────────────────────────────────────────────────────────────
@@ -618,9 +618,16 @@ export class AuthService {
           )[0]?.metadata,
     );
     const isAdmin = user.role === 'ADMIN';
+    // HRMS P0: roles in security.mandatory_2fa_roles (always ADMIN; Admin →
+    // Security can add HR, FINANCE…) must use an authenticator app.
+    const mustUse2fa = await this.securityPolicy.requires2fa(user.role);
+    const totpLabel = `HomeGenny ${isAdmin ? 'Admin' : user.role}:${user.phone}`;
+    // Roles in security.short_session_roles (always ADMIN, 8 h by default) sign
+    // in for a fixed number of hours with no 7-day refresh. Null = normal sign-in.
+    const sessionMax = await this.securityPolicy.sessionMaxSeconds(user.role);
 
-    // ── ADMIN: mandatory hardware/TOTP 2FA ──────────────────────────────────
-    if (isAdmin) {
+    // ── Mandatory authenticator (TOTP) 2FA ──────────────────────────────────
+    if (mustUse2fa) {
       if (!metadata.totp_secret) {
         // First-time Admin login: auto-provision TOTP secret (base32) and ask UI to show QR setup wizard
         const secret = generateTotpSecret();
@@ -629,12 +636,12 @@ export class AuthService {
           `UPDATE users SET metadata = $1::jsonb WHERE id = $2`,
           [JSON.stringify(newMeta), user.id],
         );
-        this.logger.warn(`[ADMIN-2FA] Generated new TOTP secret for Admin ${user.phone}`);
+        this.logger.warn(`[2FA] Generated new TOTP secret for ${user.role} ${user.phone}`);
         return {
           requires_totp_setup: true,
           user_id:       user.id,
           totp_secret:   secret,
-          otpauth_url:   buildOtpauthUrl(secret, user.phone, `HomeGenny Admin:${user.phone}`),
+          otpauth_url:   buildOtpauthUrl(secret, user.phone, totpLabel),
         };
       }
 
@@ -646,7 +653,7 @@ export class AuthService {
             requires_totp_setup: true,
             user_id:     user.id,
             totp_secret: secret,
-            otpauth_url: buildOtpauthUrl(secret, user.phone, `HomeGenny Admin:${user.phone}`),
+            otpauth_url: buildOtpauthUrl(secret, user.phone, totpLabel),
           };
         }
         return { requires_2fa: true, user_id: user.id };
@@ -671,7 +678,7 @@ export class AuthService {
         );
       }
     } else {
-      // ── Non-admin: optional TOTP (existing behaviour) ─────────────────────
+      // ── Other roles: optional TOTP, if they enrolled themselves ───────────
       if (metadata.totp_enabled && metadata.totp_secret) {
         if (!meta?.totp) {
           return { requires_2fa: true, user_id: user.id };
@@ -697,19 +704,19 @@ export class AuthService {
     const sessionId = randomUUID();
     const loginAt   = Math.floor(Date.now() / 1000);
 
-    // ── Admin gets shorter-lived access token, loginAt embedded in payload ──
-    const adminExpiresIn = isAdmin ? '8h' : undefined;
+    // ── Short-session roles: token life capped, loginAt + sessMax in payload ──
     const payload = {
       sub:      user.id,
       phone:    user.phone,
       role:     user.role,
       branchId: user.branch_id,
       sid:      sessionId,
-      loginAt,  // absolute session start for Admin 8-hour enforcement
+      loginAt,  // absolute session start, for the short-session wall
+      ...(sessionMax ? { sessMax: sessionMax } : {}),
     };
 
-    const signOptions = adminExpiresIn
-      ? { expiresIn: adminExpiresIn }
+    const signOptions = sessionMax
+      ? { expiresIn: `${sessionMax}s` }
       : undefined;
 
     const accessToken = signOptions
@@ -730,11 +737,11 @@ export class AuthService {
     // token unique to its own session.
     const refreshToken = this.jwtService.sign(
       { sub: user.id, sid: sessionId, loginAt },
-      { secret: refreshSecret, expiresIn: isAdmin ? '8h' : refreshExpiry },
+      { secret: refreshSecret, expiresIn: sessionMax ? `${sessionMax}s` : refreshExpiry },
     );
 
     const hash = hashRefreshToken(refreshToken);
-    const refreshTtlMs = (isAdmin ? ADMIN_SESSION_MAX_SECONDS : SEVEN_DAYS_SECONDS) * 1000;
+    const refreshTtlMs = (sessionMax ?? SEVEN_DAYS_SECONDS) * 1000;
     try {
       await this.prisma.userSession.create({
         data: {
@@ -888,20 +895,21 @@ export class AuthService {
 
     const user = rows[0];
 
-    // ── Enforce absolute 8-hour Admin session wall ─────────────────────────
-    if (user.role === 'ADMIN') {
+    // ── Enforce the absolute session wall for short-session roles ──────────
+    const sessionMax = await this.securityPolicy.sessionMaxSeconds(user.role);
+    if (sessionMax) {
       const loginAt = user.last_login_at
         ? new Date(user.last_login_at).getTime() / 1000
         : 0;
       const elapsed = Math.floor(Date.now() / 1000) - loginAt;
-      if (elapsed > ADMIN_SESSION_MAX_SECONDS) {
+      if (elapsed > sessionMax) {
         // Ends this device's session only — other devices keep theirs.
         void this.prisma.userSession.update({
           where: { id: session.id },
           data:  { revokedAt: new Date() },
         }).catch(() => undefined);
         throw new ForbiddenException(
-          'Admin session has expired (8-hour limit). Please log in again.',
+          `Session has expired (${Math.round(sessionMax / 3600)}-hour limit). Please log in again.`,
         );
       }
     }
@@ -920,9 +928,10 @@ export class AuthService {
       // every refreshed token would immediately fail the session check below.
       sid:      session.id,
       loginAt,
+      ...(sessionMax ? { sessMax: sessionMax } : {}),
     };
 
-    const signOptions = user.role === 'ADMIN' ? { expiresIn: '8h' } : undefined;
+    const signOptions = sessionMax ? { expiresIn: `${sessionMax}s` } : undefined;
     const accessToken = signOptions
       ? this.jwtService.sign(payload, signOptions)
       : this.jwtService.sign(payload);
@@ -1124,31 +1133,44 @@ export class AuthService {
   // TOTP management
   // ────────────────────────────────────────────────────────────────────────────
 
-  /** Admin-only: issue a fresh TOTP secret (e.g. wrong authenticator entry scanned). */
+  /**
+   * Issue a fresh TOTP secret during first setup (e.g. the wrong authenticator
+   * entry was scanned), for any role that must use 2FA.
+   *
+   * HRMS P0: only while setup is NOT yet confirmed. Before, a phone + password
+   * re-issued the secret even when 2FA was already on, so anyone who knew the
+   * password could replace the authenticator and walk past 2FA. Once 2FA is
+   * confirmed, a lost phone goes through Admin → Users → Reset 2FA (audited).
+   */
   async resetAdmin2faSetup(phone: string, password: string): Promise<TotpSetupRequired> {
     const user = await this.validateUser(phone, password);
-    if (user.role !== 'ADMIN') {
-      throw new ForbiddenException('Only Admin accounts use this setup flow');
+    if (!(await this.securityPolicy.requires2fa(user.role))) {
+      throw new ForbiddenException('Only roles that must use 2FA use this setup flow');
     }
 
-    const secret = generateTotpSecret();
     const rows = await this.dataSource.query<{ metadata: unknown }[]>(
       `SELECT metadata FROM users WHERE id = $1`,
       [user.id],
     );
     const metadata = parseUserMetadata(rows[0]?.metadata);
+    if (metadata.totp_enabled === true) {
+      throw new ForbiddenException(
+        '2FA is already set up on this account. If the phone with the authenticator is lost, ask an Admin to reset 2FA (Admin → Users).',
+      );
+    }
+    const secret = generateTotpSecret();
     const newMeta = { ...metadata, totp_secret: secret, totp_enabled: false };
     await this.dataSource.query(
       `UPDATE users SET metadata = $1::jsonb WHERE id = $2`,
       [JSON.stringify(newMeta), user.id],
     );
-    this.logger.warn(`[ADMIN-2FA] Reset TOTP secret for Admin ${user.phone}`);
+    this.logger.warn(`[2FA] Re-issued TOTP setup secret for ${user.role} ${user.phone}`);
 
     return {
       requires_totp_setup: true,
       user_id:       user.id,
       totp_secret:   secret,
-      otpauth_url:   buildOtpauthUrl(secret, user.phone, `HomeGenny Admin:${user.phone}`),
+      otpauth_url:   buildOtpauthUrl(secret, user.phone, `HomeGenny ${user.role === 'ADMIN' ? 'Admin' : user.role}:${user.phone}`),
     };
   }
 

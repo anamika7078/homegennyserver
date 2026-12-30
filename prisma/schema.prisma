@@ -990,12 +990,17 @@ model AuditLog {
   after      Json?
   metadata   Json        @default("{}")
   createdAt  DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
-  action     AuditAction
+  /// Nullable since HRMS P0: a row names either an AuditAction (enum, owned by
+  /// postgres) or a free `event` (e.g. SENSITIVE_VIEW, SECURITY_POLICY_CHANGE).
+  action     AuditAction?
+  event      String?     @db.VarChar(60)
   actor      User?       @relation(fields: [actorId], references: [id])
 
   @@index([actorId])
   @@index([action])
   @@index([createdAt(sort: Desc)])
+  @@index([event, createdAt(sort: Desc)], map: "idx_audit_logs_event_created")
+  @@index([entityType, entityId, createdAt(sort: Desc)], map: "idx_audit_logs_entity_created")
   @@map("audit_logs")
 }
 

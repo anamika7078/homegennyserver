@@ -74,14 +74,15 @@ export class VerificationController {
   @ApiBody({
     schema: {
       type: 'object',
-      required: ['aadhaar_number'],
       properties: {
-        aadhaar_number: { type: 'string', example: '999988887777', description: '12-digit Aadhaar number' },
+        aadhaar_number: { type: 'string', example: '999988887777', description: '12-digit Aadhaar number. Leave it out (or send the masked value) together with staff_id to use the number on file.' },
+        staff_id: { type: 'string', description: 'Staff whose stored Aadhaar is used when aadhaar_number is missing or masked (HRMS P0: screens see Aadhaar masked).' },
       },
     },
   })
-  async generateAadhaarOtp(@Body() body: { aadhaar_number: string }) {
-    return this.verificationService.generateAadhaarOtp(body.aadhaar_number);
+  async generateAadhaarOtp(@Body() body: { aadhaar_number?: string; staff_id?: string }) {
+    const aadhaar = await this.verificationService.resolveAadhaarNumber(body.aadhaar_number, body.staff_id);
+    return this.verificationService.generateAadhaarOtp(aadhaar);
   }
 
   @Post('aadhaar/verify-otp')
@@ -94,7 +95,7 @@ export class VerificationController {
   @ApiBody({
     schema: {
       type: 'object',
-      required: ['reference_id', 'otp', 'aadhaar_number'],
+      required: ['reference_id', 'otp'],
       properties: {
         reference_id: { type: 'string', description: 'From aadhaar/generate-otp' },
         otp: { type: 'string', example: '123456', description: 'Any value accepted in mock mode' },
@@ -103,8 +104,9 @@ export class VerificationController {
       },
     },
   })
-  async verifyAadhaarOtp(@Body() body: { reference_id: string; otp: string; aadhaar_number: string; staff_id?: string }) {
-    return this.verificationService.verifyAadhaarOtp(body.reference_id, body.otp, body.aadhaar_number, body.staff_id);
+  async verifyAadhaarOtp(@Body() body: { reference_id: string; otp: string; aadhaar_number?: string; staff_id?: string }) {
+    const aadhaar = await this.verificationService.resolveAadhaarNumber(body.aadhaar_number, body.staff_id);
+    return this.verificationService.verifyAadhaarOtp(body.reference_id, body.otp, aadhaar, body.staff_id);
   }
 
   @Post('pv/submit/:staffId')
